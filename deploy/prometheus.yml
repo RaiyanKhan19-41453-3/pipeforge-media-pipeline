@@ -1,0 +1,21 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: pipeforge
+    scrape_interval: 5s
+    static_configs:
+      - targets:
+          - gateway:8080
+          - auth-svc:8080
+          - ingest-svc:8080
+          - router-svc:8080
+          - worker-thumbnail:8080
+          - worker-ocr:8080
+          - worker-transcode:8080
+          - status-svc:8080
+          - webhook-svc:8080
+          - billing-svc:8080
+        labels:
+          env: dev

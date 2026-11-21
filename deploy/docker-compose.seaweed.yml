@@ -1,0 +1,24 @@
+# Low-resource override: S3-compatible object storage without building MinIO
+# from source. The application still uses minio-go against the S3 API.
+services:
+  minio:
+    image: chrislusf/seaweedfs:latest
+    build: !reset null
+    entrypoint: ["weed"]
+    command:
+      - server
+      - -dir=/data
+      - -s3
+      - -s3.port=9000
+      - -s3.config=/etc/seaweedfs/s3.json
+      - -ip.bind=0.0.0.0
+      - -master.port=9333
+      - -filer.port=8888
+    volumes:
+      - miniodata:/data
+      - ./s3.json:/etc/seaweedfs/s3.json:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:9333/cluster/status >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30

@@ -1,0 +1,164 @@
+# Pipeforge
+
+A self-hostable, event-driven media processing pipeline (mini self-hosted Cloudinary).
+Clients upload files via API; Pipeforge runs them through processing stages and sends
+signed webhooks when work finishes. One Go module, Kafka in KRaft mode, Postgres
+(database-per-service), MinIO, Redis. Everything runs in Docker — nothing is installed
+on the host.
+
+## Quickstart
+
+```bash
+cp .env.example .env          # already present in this checkout
+make doctor                   # Kafka KRaft: create topics + produce/consume one message
+make up-core                  # image/PDF pipeline
+make test-integration         # end-to-end: upload JPEG -> thumbnails + OCR text
+```
+
+Other profiles:
+
+```bash
+make up-full                  # core + video transcode (720p)
+make up-billing               # core + per-tenant metering
+make down                     # stop everything
+```
+
+Endpoints (local):
+
+| URL | Purpose |
+|---|---|
+| `http://localhost:18080` | gateway (all API traffic) |
+| `http://localhost:19001` | MinIO console (`pipeforge` / `pipeforge123`) |
+| `http://localhost:19090` | Prometheus |
+| `http://localhost:18082` | webhook endpoint registration |
+| `http://localhost:18083` | billing usage (billing profile) |
+
+Host ports are offset from the container ports (8080/9000/9001/9090) because development
+machines often already have those ports taken by other projects. Inside the compose
+network the services use their standard ports.
+
+If your machine cannot build MinIO from source (`deploy/minio.Dockerfile`), a
+low-resource S3-compatible alternative is provided:
+
+```bash
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.seaweed.yml \
+  --env-file .env --profile core up -d --build
+```
+
+The application code still talks S3 through `minio-go`, so no code changes are needed.
+
+Demo API key: `pf_demo_key_123` (tenant `demo-tenant`). Add `X-API-Key: pf_demo_key_123`
+to every gateway request. Create more keys with `POST /v1/keys` on auth-svc (port 8080
+inside the network, gRPC on 9090).
+
+## Architecture
+
+```
+                         ┌─────────┐
+   client ──X-API-Key──▶ │ gateway │  (auth via gRPC + Redis cache, rate limit)
+                         └────┬────┘
+                    ┌────────┴────────┐
+                    ▼                 ▼
+             ┌─────────────┐   ┌─────────────┐
+             │ ingest-svc  │   │ status-svc  │   CQRS read side (own DB)
+             └──────┬──────┘   └──────▲──────┘
+                    │ outbox                │ stage.* / job.* events
+                    ▼                       │
+              ┌──────────┐           ┌─────────────┐
+              │  Kafka   │◀──────────│  router-svc │  jobs + stages (own DB)
+              │  KRaft   │  outbox   └──────┬──────┘
+              └────┬─────┘                  │ <stage>.requested
+                   │                         ▼
+        ┌──────────┼─────────────┬───────────────┐
+        ▼          ▼             ▼               ▼
+   worker-ocr  worker-thumb  worker-transcode  webhook-svc
+   (tesseract) (Go + ffmpeg) (ffmpeg)         (HMAC POST + retries)
+        │          │             │               │
+        │          │             │          billing-svc (profile: billing)
+        ▼          ▼             ▼
+     MinIO (S3 API) — files and derived artifacts live here, never on local disk
+     (except transient files inside worker containers)
+```
+
+Each box is a separate process with its own Postgres database. No service ever
+reads another service's tables.
+
+## Kafka topics
+
+| topic | partition key | producer → consumers (consumer group) |
+|---|---|---|
+| `file.uploaded` | tenant_id | ingest → router (`router`) |
+| `thumbnail.requested` / `ocr.requested` / `transcode.requested` | file_id | router → matching worker (`worker-<stage>`) |
+| `stage.completed` / `stage.failed` | file_id | worker → router, status, webhook, billing (each its own group) |
+| `stage.retry` | file_id | worker → same worker (re-emitted when `not_before` is due) |
+| `stage.dlq` | file_id | worker → nobody (manual inspection) |
+| `job.completed` | job_id | router → status, webhook |
+
+## API reference
+
+All routes go through the gateway and require `X-API-Key` (or `Authorization: Bearer`).
+
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/v1/files` | multipart upload (field `file`), max `MAX_UPLOAD_BYTES`. Returns `file_id`, `job_id` (202). |
+| `GET` | `/v1/files/{id}` | file record from the status read model |
+| `GET` | `/v1/jobs` | recent jobs (optionally `?tenant_id=`) |
+| `GET` | `/v1/jobs/{id}` | job detail including per-stage status, attempts and artifact keys |
+
+Direct (non-gateway) service endpoints:
+
+| Method | Path | Service | Description |
+|---|---|---|---|
+| `POST` | `/v1/tenants` | auth-svc | create tenant `{name}` |
+| `POST` | `/v1/keys` | auth-svc | issue key `{tenant_id, name}` — plaintext returned once |
+| `DELETE` | `/v1/keys/{id}` | auth-svc | revoke key |
+| `POST` | `/v1/webhooks` | webhook-svc | register `{tenant_id, url, secret}` |
+| `GET` | `/v1/usage` | billing-svc | monthly usage per tenant |
+
+Every service exposes `/healthz`, `/readyz` and Prometheus `/metrics` on port 8080
+(auth-svc also serves gRPC on 9090).
+
+Webhook deliveries carry `X-Pipeforge-Signature: sha256=<hex HMAC-SHA256 of the raw
+body using the endpoint secret>`. Failed deliveries retry with exponential backoff,
+up to 5 attempts, then are marked `dead` in the `webhooks` database.
+
+## Verification
+
+- `make test` — table-driven unit tests for router stage decisions and the outbox relay.
+- `make doctor` — Phase 0 Kafka smoke test.
+- `make test-integration` — uploads a JPEG containing text, polls the job to completion,
+  asserts thumbnails exist in MinIO and OCR text is stored.
+
+## Design decisions (boring options)
+
+- **HTTP router:** `chi`. **Postgres driver:** `pgx` + `golang-migrate`. **JWT:** none —
+  per-tenant API keys are SHA-256 hashed at rest; only the hash is stored.
+- **Job ID = file ID** (one job per upload) so clients can poll `/v1/jobs/{id}` with the
+  upload response directly.
+- **Stage selection:** images → thumbnail + OCR; PDF → OCR; video → thumbnail + transcode;
+  unknown types → best-effort OCR.
+- **Event envelope:** one JSON struct for every topic; large data (files, OCR text) is
+  referenced by key/ref, never carried on Kafka.
+- **Idempotency:** Redis `SETNX` on `(stage, stage_id, attempt)` before side effects;
+  jobs/stages use unique constraints. Failure always commits the consumed offset after
+  publishing a `stage.retry` / `stage.dlq` event, so retries are explicit rather than
+  redelivery-driven. Trade-off: a crash between `SETNX` and side effect delays that
+  attempt until the 1h idempotency key expires.
+- **Kafka topic creation:** `kafka-init` one-shot runs `kafka-doctor` before any service
+  starts; broker auto-create is also enabled as a fallback.
+- **MinIO image:** built from source in Docker because the official image is no longer
+  published on Docker Hub.
+- **Container memory:** `mem_limit` on every container; Kafka JVM heap capped at 384 MB,
+  Postgres `shared_buffers=64MB` / `max_connections=25`. Total stack ≈ 1.4 GB.
+
+## Build phases
+
+- Phase 0: Kafka/Postgres/Redis/MinIO + `kafka-doctor`.
+- Phase 1: auth-svc (gRPC) + gateway (key check, rate limit, proxy).
+- Phase 2: ingest-svc (MinIO + outbox → `file.uploaded`).
+- Phase 3: router-svc (job + stages → `*.requested`, `job.completed`).
+- Phase 4: thumbnail + OCR workers + status read model.
+- Phase 5: retries + DLQ + signed webhooks.
+- Phase 6: transcode worker (`full`) + billing (`billing`).
+
+Kubernetes/Helm/KEDA are intentionally out of scope.

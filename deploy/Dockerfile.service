@@ -1,0 +1,18 @@
+# Multi-stage build for the stateless Go services (static binary + distroless).
+FROM golang:1.23-bookworm AS build
+ENV GOPROXY=https://proxy.golang.org,direct \
+    CGO_ENABLED=0 \
+    GOOS=linux
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+ARG SERVICE
+RUN GOMAXPROCS=2 go build -trimpath -ldflags="-s -w" -o /out/app ./cmd/${SERVICE}
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/app /app
+COPY --from=build /src/migrations /migrations
+USER nonroot:nonroot
+EXPOSE 8080 9090
+ENTRYPOINT ["/app"]

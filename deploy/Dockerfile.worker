@@ -1,0 +1,21 @@
+# Multi-stage build for workers: static Go binary on alpine with the system
+# tools each stage needs (tesseract / ffmpeg / poppler).
+FROM golang:1.23-bookworm AS build
+ENV GOPROXY=https://proxy.golang.org,direct \
+    CGO_ENABLED=0 \
+    GOOS=linux
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+ARG SERVICE
+RUN GOMAXPROCS=2 go build -trimpath -ldflags="-s -w" -o /out/app ./cmd/${SERVICE}
+
+FROM alpine:3.20
+ARG PACKAGES
+RUN apk add --no-cache ca-certificates $PACKAGES
+COPY --from=build /out/app /usr/local/bin/app
+COPY --from=build /src/migrations /migrations
+RUN mkdir -p /tmp && chmod 1777 /tmp
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/app"]

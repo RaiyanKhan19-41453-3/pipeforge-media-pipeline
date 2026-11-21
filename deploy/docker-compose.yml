@@ -1,0 +1,283 @@
+name: pipeforge
+
+x-log: &log
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-app: &app
+  env_file:
+    - ../.env
+  logging: *log
+  restart: unless-stopped
+
+x-infra-dep: &infradep
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+  minio:
+    condition: service_healthy
+  kafka:
+    condition: service_healthy
+  kafka-init:
+    condition: service_completed_successfully
+
+# Profiles: core = image/PDF pipeline, full = + video transcode,
+# billing = + metering. Core services appear in all three so every profile is
+# a complete, usable stack.
+services:
+  postgres:
+    <<: *app
+    image: postgres:16-alpine
+    mem_limit: 256m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - max_connections=25
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    <<: *app
+    image: redis:7-alpine
+    mem_limit: 96m
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # MinIO is built from source (the official image is no longer on Docker Hub).
+  minio:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/minio.Dockerfile
+    mem_limit: 256m
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+    command: ["server", "/data", "--console-address", ":9001"]
+    volumes:
+      - miniodata:/data
+    ports:
+      - "19000:9000"
+      - "19001:9001"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:9000/minio/health/live >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  kafka:
+    <<: *app
+    image: apache/kafka:3.8.0
+    mem_limit: 640m
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
+      KAFKA_HEAP_OPTS: "-Xmx384M -Xms384M -Xss1M -XX:MaxMetaspaceSize=96M"
+    volumes:
+      - kafkadata:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list >/dev/null 2>&1"]
+      interval: 8s
+      timeout: 8s
+      retries: 30
+
+  # One-shot: create all topics, produce + consume a message.
+  kafka-init:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE: kafka-doctor
+    mem_limit: 128m
+    restart: "no"
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  prometheus:
+    <<: *app
+    image: prom/prometheus:v3.3.1
+    mem_limit: 256m
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "19090:9090"
+    command: ["--config.file=/etc/prometheus/prometheus.yml"]
+
+  gateway:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE: gateway
+    mem_limit: 128m
+    profiles: ["core", "full", "billing"]
+    ports:
+      - "18080:8080"
+    depends_on: *infradep
+
+  auth-svc:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE: auth-svc
+    mem_limit: 128m
+    profiles: ["core", "full", "billing"]
+    depends_on: *infradep
+
+  ingest-svc:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE: ingest-svc
+    mem_limit: 128m
+    profiles: ["core", "full", "billing"]
+    depends_on: *infradep
+
+  router-svc:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE: router-svc
+    mem_limit: 128m
+    profiles: ["core", "full", "billing"]
+    depends_on: *infradep
+
+  worker-thumbnail:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker
+      args:
+        SERVICE: worker-thumbnail
+        PACKAGES: "ffmpeg"
+    mem_limit: 192m
+    profiles: ["core", "full", "billing"]
+    depends_on: *infradep
+
+  worker-ocr:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker
+      args:
+        SERVICE: worker-ocr
+        PACKAGES: "tesseract-ocr tesseract-ocr-data-eng poppler-utils"
+    mem_limit: 192m
+    profiles: ["core", "full", "billing"]
+    depends_on: *infradep
+
+  status-svc:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE: status-svc
+    mem_limit: 128m
+    profiles: ["core", "full", "billing"]
+    depends_on: *infradep
+
+  webhook-svc:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE: webhook-svc
+    mem_limit: 128m
+    profiles: ["core", "full", "billing"]
+    ports:
+      - "18082:8080"
+    depends_on: *infradep
+
+  worker-transcode:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.worker
+      args:
+        SERVICE: worker-transcode
+        PACKAGES: "ffmpeg"
+    mem_limit: 256m
+    profiles: ["full"]
+    depends_on: *infradep
+
+  billing-svc:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE: billing-svc
+    mem_limit: 128m
+    profiles: ["billing"]
+    ports:
+      - "18083:8080"
+    depends_on: *infradep
+
+  # One-shot integration test (only started explicitly with --profile test).
+  itest:
+    <<: *app
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.service
+      args:
+        SERVICE: itest
+    mem_limit: 128m
+    restart: "no"
+    profiles: ["test"]
+    depends_on: *infradep
+
+volumes:
+  pgdata:
+  miniodata:
+  kafkadata:
+  promdata:

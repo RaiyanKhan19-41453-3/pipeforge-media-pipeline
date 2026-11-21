@@ -1,0 +1,36 @@
+syntax = "proto3";
+
+package pipeforge.auth.v1;
+
+option go_package = "github.com/pipeforge/pipeforge/gen/auth;authpb";
+
+service AuthService {
+  rpc VerifyKey(VerifyKeyRequest) returns (VerifyKeyResponse);
+  rpc CreateTenant(CreateTenantRequest) returns (Tenant);
+  rpc CreateAPIKey(CreateAPIKeyRequest) returns (CreateAPIKeyResponse);
+  rpc RevokeAPIKey(RevokeAPIKeyRequest) returns (RevokeAPIKeyResponse);
+}
+
+message VerifyKeyRequest { string key = 1; }
+message VerifyKeyResponse {
+  bool valid = 1;
+  string tenant_id = 2;
+}
+
+message CreateTenantRequest { string name = 1; }
+message Tenant {
+  string id = 1;
+  string name = 2;
+}
+
+message CreateAPIKeyRequest {
+  string tenant_id = 1;
+  string name = 2;
+}
+message CreateAPIKeyResponse {
+  string id = 1;
+  string key = 2;
+}
+
+message RevokeAPIKeyRequest { string id = 1; }
+message RevokeAPIKeyResponse { bool ok = 1; }
