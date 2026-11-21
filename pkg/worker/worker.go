@@ -92,6 +92,13 @@ func (r *Runner) Run(ctx context.Context) error {
 	return nil
 }
 
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "...(truncated)"
+}
+
 func (r *Runner) process(ctx context.Context, ev events.Event) error {
 	if ev.Attempt == 0 {
 		ev.Attempt = 1
@@ -130,10 +137,11 @@ func (r *Runner) process(ctx context.Context, ev events.Event) error {
 	// the failure event itself fails, redelivery must be able to try again.
 	releaseKey()
 
-	r.Log.Warn("stage failed", "stage", r.Stage, "stage_id", ev.StageID, "error", handleErr)
+	errText := truncate(handleErr.Error(), 2000)
+	r.Log.Warn("stage failed", "stage", r.Stage, "stage_id", ev.StageID, "error", errText)
 	failed := ev
 	failed.Type = events.StageFailed
-	failed.Error = handleErr.Error()
+	failed.Error = errText
 	if pubErr := kafka.Publish(ctx, r.Writer, events.StageFailed, ev.FileID, failed); pubErr != nil {
 		return pubErr
 	}
@@ -141,14 +149,14 @@ func (r *Runner) process(ctx context.Context, ev events.Event) error {
 	if ev.Attempt >= r.MaxAttempts {
 		dlq := ev
 		dlq.Type = events.StageDLQ
-		dlq.Error = handleErr.Error()
+		dlq.Error = errText
 		return kafka.Publish(ctx, r.Writer, events.StageDLQ, ev.FileID, dlq)
 	}
 
 	retry := ev
 	retry.Type = events.StageRetry
 	retry.Attempt = ev.Attempt + 1
-	retry.Error = handleErr.Error()
+	retry.Error = errText
 	backoff := time.Duration(1<<uint(retry.Attempt-1)) * time.Second
 	retry.NotBefore = time.Now().Add(backoff).UnixNano()
 	return kafka.Publish(ctx, r.Writer, events.StageRetry, ev.FileID, retry)
