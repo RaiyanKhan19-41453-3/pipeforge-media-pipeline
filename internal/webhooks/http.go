@@ -5,7 +5,7 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/pipeforge/pipeforge/pkg/tenant"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/tenant"
 )
 
 func MountHTTP(r chi.Router, svc *Service) {

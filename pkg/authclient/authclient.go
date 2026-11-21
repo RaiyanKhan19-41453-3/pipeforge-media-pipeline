@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 
-	authpb "github.com/pipeforge/pipeforge/gen/auth"
+	authpb "github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/gen/auth"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 )

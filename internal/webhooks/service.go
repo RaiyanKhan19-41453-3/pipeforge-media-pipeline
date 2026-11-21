@@ -15,7 +15,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/pipeforge/pipeforge/pkg/events"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/events"
 )
 
 type Service struct {

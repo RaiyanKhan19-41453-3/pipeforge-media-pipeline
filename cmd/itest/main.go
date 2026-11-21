@@ -21,8 +21,8 @@ import (
 	"golang.org/x/image/font/basicfont"
 	"golang.org/x/image/math/fixed"
 
-	"github.com/pipeforge/pipeforge/pkg/config"
-	"github.com/pipeforge/pipeforge/pkg/storage"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/config"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/storage"
 )
 
 const demoKey = "pf_demo_key_123"

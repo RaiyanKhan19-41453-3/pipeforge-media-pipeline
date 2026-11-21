@@ -8,8 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/pipeforge/pipeforge/pkg/events"
-	"github.com/pipeforge/pipeforge/pkg/kafka"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/events"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/kafka"
 )
 
 func main() {

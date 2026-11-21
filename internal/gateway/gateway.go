@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/pipeforge/pipeforge/pkg/authclient"
-	"github.com/pipeforge/pipeforge/pkg/tenant"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/authclient"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/tenant"
 	"github.com/redis/go-redis/v9"
 )
 

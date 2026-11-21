@@ -8,12 +8,12 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pipeforge/pipeforge/internal/gateway"
-	"github.com/pipeforge/pipeforge/pkg/authclient"
-	"github.com/pipeforge/pipeforge/pkg/cache"
-	"github.com/pipeforge/pipeforge/pkg/config"
-	"github.com/pipeforge/pipeforge/pkg/httpserver"
-	"github.com/pipeforge/pipeforge/pkg/logging"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/internal/gateway"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/authclient"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/cache"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/config"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/httpserver"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/logging"
 )
 
 func main() {

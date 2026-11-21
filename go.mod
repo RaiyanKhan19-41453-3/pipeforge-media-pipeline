@@ -1,4 +1,4 @@
-module github.com/pipeforge/pipeforge
+module github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline
 
 go 1.23
 

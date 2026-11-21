@@ -9,15 +9,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/pipeforge/pipeforge/internal/thumbnail"
-	"github.com/pipeforge/pipeforge/pkg/cache"
-	"github.com/pipeforge/pipeforge/pkg/config"
-	"github.com/pipeforge/pipeforge/pkg/events"
-	"github.com/pipeforge/pipeforge/pkg/httpserver"
-	"github.com/pipeforge/pipeforge/pkg/kafka"
-	"github.com/pipeforge/pipeforge/pkg/logging"
-	"github.com/pipeforge/pipeforge/pkg/storage"
-	"github.com/pipeforge/pipeforge/pkg/worker"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/internal/thumbnail"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/cache"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/config"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/events"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/httpserver"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/kafka"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/logging"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/storage"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/worker"
 )
 
 func main() {

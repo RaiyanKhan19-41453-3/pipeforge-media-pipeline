@@ -6,8 +6,8 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/pipeforge/pipeforge/pkg/events"
-	"github.com/pipeforge/pipeforge/pkg/outbox"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/events"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/outbox"
 )
 
 type Service struct{ pool *pgxpool.Pool }

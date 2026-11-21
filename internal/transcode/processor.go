@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/pipeforge/pipeforge/pkg/events"
-	"github.com/pipeforge/pipeforge/pkg/storage"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/events"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/storage"
 )
 
 type Processor struct {

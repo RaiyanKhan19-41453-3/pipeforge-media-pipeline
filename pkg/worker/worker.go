@@ -11,8 +11,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pipeforge/pipeforge/pkg/events"
-	"github.com/pipeforge/pipeforge/pkg/kafka"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/events"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/kafka"
 	"github.com/redis/go-redis/v9"
 	kafkago "github.com/segmentio/kafka-go"
 )

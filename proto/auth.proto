@@ -2,7 +2,7 @@ syntax = "proto3";
 
 package pipeforge.auth.v1;
 
-option go_package = "github.com/pipeforge/pipeforge/gen/auth;authpb";
+option go_package = "github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/gen/auth;authpb";
 
 service AuthService {
   rpc VerifyKey(VerifyKeyRequest) returns (VerifyKeyResponse);

@@ -3,7 +3,7 @@ package auth
 import (
 	"context"
 
-	authpb "github.com/pipeforge/pipeforge/gen/auth"
+	authpb "github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/gen/auth"
 )
 
 type GRPCServer struct {

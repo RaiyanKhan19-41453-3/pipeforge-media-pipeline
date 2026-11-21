@@ -8,8 +8,8 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/pipeforge/pipeforge/pkg/logging"
-	"github.com/pipeforge/pipeforge/pkg/metrics"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/logging"
+	"github.com/RaiyanKhan19-41453-3/pipeforge-media-pipeline/pkg/metrics"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
