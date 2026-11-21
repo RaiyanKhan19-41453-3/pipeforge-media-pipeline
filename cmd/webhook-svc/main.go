@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -35,6 +36,9 @@ func main() {
 	}
 	defer pool.Close()
 	svc := webhooks.New(pool, log)
+	if err := svc.Recover(ctx); err != nil {
+		log.Error("webhook recovery failed", "error", err)
+	}
 
 	base := httpserver.New("webhook-svc", log, svc.Healthy)
 	webhooks.MountHTTP(base.Router, svc)
@@ -45,22 +49,31 @@ func main() {
 	}
 
 	brokers := kafka.Brokers("kafka:9092")
-	for _, topic := range []string{events.StageCompleted, events.JobCompleted} {
-		reader := kafka.NewReader(brokers, topic, "webhook")
-		go func(t string) {
-			err := kafka.Consume(ctx, reader, log, func(c context.Context, m kafkago.Message) error {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for _, topic := range []string{
+		events.StageCompleted, events.StageFailed, events.StageRetry, events.StageDLQ,
+		events.JobCompleted,
+	} {
+		t := topic
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			kafka.ConsumeForever(ctx, func() *kafkago.Reader {
+				return kafka.NewReader(brokers, t, "webhook")
+			}, log, func(c context.Context, m kafkago.Message) error {
 				ev, err := events.Decode(m.Value)
 				if err != nil {
-					return err
+					log.Warn("skipping malformed event", "topic", m.Topic, "error", err)
+					return nil
 				}
 				return svc.HandleEvent(c, ev)
 			})
-			if err != nil {
-				log.Error("consumer stopped", "topic", t, "error", err)
-			}
-		}(topic)
+		}()
 	}
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if err := svc.RunDispatcher(ctx, 500*time.Millisecond); err != nil {
 			log.Error("dispatcher stopped", "error", err)
 		}

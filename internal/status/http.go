@@ -2,9 +2,11 @@ package status
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 )
 
 func tenant(r *http.Request) string {
@@ -24,7 +26,7 @@ func MountHTTP(r chi.Router, svc *Service) {
 		writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
 	})
 	r.Get("/v1/jobs/{id}", func(w http.ResponseWriter, req *http.Request) {
-		job, err := svc.GetJob(req.Context(), chi.URLParam(req, "id"))
+		job, err := svc.GetJob(req.Context(), chi.URLParam(req, "id"), tenant(req))
 		if err != nil {
 			writeError(w, err)
 			return
@@ -32,7 +34,7 @@ func MountHTTP(r chi.Router, svc *Service) {
 		writeJSON(w, http.StatusOK, job)
 	})
 	r.Get("/v1/files/{id}", func(w http.ResponseWriter, req *http.Request) {
-		f, err := svc.GetFile(req.Context(), chi.URLParam(req, "id"))
+		f, err := svc.GetFile(req.Context(), chi.URLParam(req, "id"), tenant(req))
 		if err != nil {
 			writeError(w, err)
 			return
@@ -42,7 +44,13 @@ func MountHTTP(r chi.Router, svc *Service) {
 }
 
 func writeError(w http.ResponseWriter, err error) {
-	http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusNotFound)
+	code := http.StatusInternalServerError
+	if errors.Is(err, pgx.ErrNoRows) {
+		code = http.StatusNotFound
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -70,6 +70,13 @@ func (s *Service) HandleStageCompleted(ctx context.Context, ev events.Event) err
 	}
 	defer tx.Rollback(ctx)
 
+	// Serialize completions for the same job: without this lock two concurrent
+	// transactions can both see remaining>0 and neither emits job.completed.
+	var jobID string
+	if err := tx.QueryRow(ctx, `SELECT id FROM jobs WHERE id=$1 FOR UPDATE`, ev.JobID).Scan(&jobID); err != nil {
+		return fmt.Errorf("lock job: %w", err)
+	}
+
 	tag, err := tx.Exec(ctx,
 		`UPDATE stages SET status='completed', updated_at=now()
 		 WHERE id=$1 AND status<>'completed'`, ev.StageID)
@@ -109,10 +116,41 @@ func (s *Service) HandleStageCompleted(ctx context.Context, ev events.Event) err
 	return tx.Commit(ctx)
 }
 
-// HandleStageFailure records failed attempts on the stage row.
+// HandleStageFailure records failed attempts. A dead-lettered stage makes the
+// job terminal (failed) and emits job.completed with the error so downstream
+// consumers are notified rather than waiting forever.
 func (s *Service) HandleStageFailure(ctx context.Context, ev events.Event, status string) error {
-	_, err := s.pool.Exec(ctx,
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	if _, err := tx.Exec(ctx,
 		`UPDATE stages SET status=$1, attempt=$2, error=$3, updated_at=now()
-		 WHERE id=$4`, status, ev.Attempt, ev.Error, ev.StageID)
-	return err
+		 WHERE id=$4`, status, ev.Attempt, ev.Error, ev.StageID); err != nil {
+		return err
+	}
+	if status != "dead" {
+		return tx.Commit(ctx)
+	}
+
+	tag, err := tx.Exec(ctx,
+		`UPDATE jobs SET status='failed', completed_at=now()
+		 WHERE id=$1 AND status NOT IN ('completed','failed')`, ev.JobID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return tx.Commit(ctx)
+	}
+
+	done := events.New(events.JobCompleted, ev.TenantID)
+	done.FileID = ev.FileID
+	done.JobID = ev.JobID
+	done.Error = ev.Error
+	if err := outbox.Insert(ctx, tx, events.JobCompleted, ev.JobID, done); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

@@ -1,10 +1,10 @@
 package gateway
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -14,6 +14,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/pipeforge/pipeforge/pkg/authclient"
+	"github.com/pipeforge/pipeforge/pkg/tenant"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -22,15 +23,11 @@ type Config struct {
 	Redis      *redis.Client
 	IngestURL  string
 	StatusURL  string
-	RateLimit  int
-	Log        *slog.Logger
-}
-
-type ctxKey struct{}
-
-func TenantID(r *http.Request) string {
-	v, _ := r.Context().Value(ctxKey{}).(string)
-	return v
+	WebhookURL string
+	BillingURL  string
+	RateLimit   int
+	AuthCacheTTL time.Duration
+	Log         *slog.Logger
 }
 
 func NewRouter(cfg Config) chi.Router {
@@ -40,12 +37,17 @@ func NewRouter(cfg Config) chi.Router {
 
 	ingest := proxy(cfg.IngestURL, true)
 	status := proxy(cfg.StatusURL, true)
+	webhook := proxy(cfg.WebhookURL, true)
+	billing := proxy(cfg.BillingURL, true)
 
-	// Ingest owns uploads; status owns the read side.
+	// Everything passes through the key-checking edge; X-Tenant-ID is injected
+	// so downstream services never trust a caller-supplied tenant id.
 	r.Post("/v1/files", ingest.ServeHTTP)
 	r.Get("/v1/files/{id}", status.ServeHTTP)
 	r.Get("/v1/jobs", status.ServeHTTP)
 	r.Get("/v1/jobs/{id}", status.ServeHTTP)
+	r.Post("/v1/webhooks", webhook.ServeHTTP)
+	r.Get("/v1/usage", billing.ServeHTTP)
 	return r
 }
 
@@ -55,12 +57,22 @@ func proxy(rawURL string, injectTenant bool) *httputil.ReverseProxy {
 		panic("bad proxy url: " + rawURL)
 	}
 	p := httputil.NewSingleHostReverseProxy(u)
+	p.Transport = &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+	}
 	if injectTenant {
 		orig := p.Director
 		p.Director = func(req *http.Request) {
 			orig(req)
-			if tenant := TenantID(req); tenant != "" {
-				req.Header.Set("X-Tenant-ID", tenant)
+			if id := tenant.From(req); id != "" {
+				req.Header.Set("X-Tenant-ID", id)
 			}
 		}
 	}
@@ -90,29 +102,38 @@ func (c Config) authMiddleware(next http.Handler) http.Handler {
 
 		tenantID, err := c.Redis.Get(ctx, cacheKey).Result()
 		if err == nil && tenantID != "" {
-			next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, ctxKey{}, tenantID)))
+			next.ServeHTTP(w, r.WithContext(tenant.With(ctx, tenantID)))
 			return
 		}
 
 		verifiedTenant, ok, err := c.AuthClient.Verify(ctx, key)
-		if err != nil || !ok {
-			c.Log.Warn("rejected api key", "error", err)
+		if err != nil {
+			c.Log.Error("auth service unavailable", "error", err)
+			http.Error(w, `{"error":"auth unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		if !ok {
+			c.Log.Warn("rejected api key")
 			http.Error(w, `{"error":"invalid api key"}`, http.StatusUnauthorized)
 			return
 		}
-		_ = c.Redis.Set(ctx, cacheKey, verifiedTenant, 5*time.Minute)
-		next.ServeHTTP(w, r.WithContext(context.WithValue(ctx, ctxKey{}, verifiedTenant)))
+		ttl := c.AuthCacheTTL
+		if ttl <= 0 {
+			ttl = 5 * time.Minute
+		}
+		_ = c.Redis.Set(ctx, cacheKey, verifiedTenant, ttl)
+		next.ServeHTTP(w, r.WithContext(tenant.With(ctx, verifiedTenant)))
 	})
 }
 
 func (c Config) rateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tenant := TenantID(r)
-		if tenant == "" || c.RateLimit <= 0 {
+		id := tenant.From(r)
+		if id == "" || c.RateLimit <= 0 {
 			next.ServeHTTP(w, r)
 			return
 		}
-		bucket := "pf:rl:" + tenant + ":" + strconv.FormatInt(time.Now().Unix()/60, 10)
+		bucket := "pf:rl:" + id + ":" + strconv.FormatInt(time.Now().Unix()/60, 10)
 		ctx := r.Context()
 		n, err := c.Redis.Incr(ctx, bucket).Result()
 		if err == nil {

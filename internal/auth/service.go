@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -26,8 +28,11 @@ func (s *Service) Verify(ctx context.Context, key string) (string, bool, error) 
 	err := s.pool.QueryRow(ctx,
 		`SELECT tenant_id, revoked FROM api_keys WHERE key_hash = $1`, HashKey(key)).
 		Scan(&tenantID, &revoked)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
 	if err != nil {
-		return "", false, nil // not found (or db error) is simply "invalid" to the caller
+		return "", false, fmt.Errorf("lookup api key: %w", err)
 	}
 	return tenantID, !revoked, nil
 }

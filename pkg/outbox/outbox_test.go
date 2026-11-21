@@ -11,27 +11,33 @@ import (
 // --- test doubles ---------------------------------------------------------
 
 type fakeStore struct {
-	events  []Event
+	events     []Event
 	pendingErr error
-	marked  []int64
+	marked     []int64
 }
 
-func (f *fakeStore) Pending(ctx context.Context, limit int) ([]Event, error) {
+func (f *fakeStore) WithPending(ctx context.Context, limit int, fn func([]Event) error) error {
 	if f.pendingErr != nil {
-		return nil, f.pendingErr
+		return f.pendingErr
 	}
-	if len(f.events) < limit {
-		return f.events, nil
+	batch := f.events
+	if len(batch) > limit {
+		batch = batch[:limit]
 	}
-	return f.events[:limit], nil
-}
-func (f *fakeStore) MarkPublished(ctx context.Context, ids []int64) error {
-	f.marked = append(f.marked, ids...)
+	if len(batch) == 0 {
+		return nil
+	}
+	if err := fn(batch); err != nil {
+		return err // nothing marked on failure
+	}
+	for _, e := range batch {
+		f.marked = append(f.marked, e.ID)
+	}
 	return nil
 }
 
 type fakePublisher struct {
-	got   []Event
+	got    []Event
 	failOn string
 }
 
@@ -49,12 +55,12 @@ var _ = (*pgxpool.Pool)(nil)
 
 func TestPublishPending(t *testing.T) {
 	tests := []struct {
-		name        string
-		events      []Event
-		failOn      string
-		wantPub     int
-		wantMarked  int
-		wantErr     bool
+		name       string
+		events     []Event
+		failOn     string
+		wantPub    int
+		wantMarked int
+		wantErr    bool
 	}{
 		{name: "empty batch", events: nil, wantPub: 0, wantMarked: 0},
 		{

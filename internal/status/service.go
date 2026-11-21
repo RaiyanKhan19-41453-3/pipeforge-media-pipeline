@@ -58,34 +58,59 @@ func (s *Service) HandleStageCompleted(ctx context.Context, ev events.Event) err
 		return err
 	}
 	defer tx.Rollback(ctx)
+
+	// stage.completed can arrive before <stage>.requested (different topics).
+	// Lock the job row and upsert the stage so counters stay correct either way.
+	var dummy string
+	_ = tx.QueryRow(ctx, `SELECT id FROM jobs WHERE id=$1 FOR UPDATE`, ev.JobID).Scan(&dummy)
+	var stageExists bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM stages WHERE id=$1)`, ev.StageID).Scan(&stageExists); err != nil {
+		return err
+	}
 	artifacts, _ := json.Marshal(ev.Artifacts)
 	tag, err := tx.Exec(ctx,
-		`UPDATE stages SET status='completed', artifacts=$1, updated_at=now()
-		 WHERE id=$2 AND status<>'completed'`, artifacts, ev.StageID)
+		`INSERT INTO stages (id, job_id, file_id, stage, status, artifacts, updated_at)
+		 VALUES ($1,$2,$3,$4,'completed',$5,now())
+		 ON CONFLICT (id) DO UPDATE SET status='completed', artifacts=EXCLUDED.artifacts, updated_at=now()
+		 WHERE stages.status <> 'completed'`,
+		ev.StageID, ev.JobID, ev.FileID, ev.Stage, artifacts)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return nil
+	if !stageExists {
+		if _, err := tx.Exec(ctx,
+			`UPDATE jobs SET stages_total=stages_total+1 WHERE id=$1`, ev.JobID); err != nil {
+			return err
+		}
 	}
-	if _, err := tx.Exec(ctx,
-		`UPDATE jobs SET status='processing', stages_done=stages_done+1
-		 WHERE id=$1 AND status<>'completed'`, ev.JobID); err != nil {
-		return err
+	if tag.RowsAffected() > 0 {
+		if _, err := tx.Exec(ctx,
+			`UPDATE jobs SET status='processing', stages_done=stages_done+1
+			 WHERE id=$1 AND status NOT IN ('completed','failed')`, ev.JobID); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }
 
 func (s *Service) HandleStageFailure(ctx context.Context, ev events.Event, status string) error {
 	_, err := s.pool.Exec(ctx,
-		`UPDATE stages SET status=$1, attempt=$2, error=$3, updated_at=now() WHERE id=$4`,
-		status, ev.Attempt, ev.Error, ev.StageID)
+		`INSERT INTO stages (id, job_id, file_id, stage, status, attempt, error, updated_at)
+		 VALUES ($1,$2,$3,$4,$5,$6,$7,now())
+		 ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, attempt=EXCLUDED.attempt,
+		   error=EXCLUDED.error, updated_at=now()`,
+		ev.StageID, ev.JobID, ev.FileID, ev.Stage, status, ev.Attempt, ev.Error)
 	return err
 }
 
 func (s *Service) HandleJobCompleted(ctx context.Context, ev events.Event) error {
+	status := "completed"
+	if ev.Error != "" {
+		status = "failed"
+	}
 	_, err := s.pool.Exec(ctx,
-		`UPDATE jobs SET status='completed', completed_at=now() WHERE id=$1`, ev.JobID)
+		`UPDATE jobs SET status=$1, completed_at=now() WHERE id=$2`, status, ev.JobID)
 	return err
 }
 
@@ -146,14 +171,19 @@ func (s *Service) ListJobs(ctx context.Context, tenantID string) ([]Job, error) 
 	return out, rows.Err()
 }
 
-func (s *Service) GetJob(ctx context.Context, id string) (*JobDetail, error) {
+func (s *Service) GetJob(ctx context.Context, id, tenantID string) (*JobDetail, error) {
 	j := &JobDetail{}
 	var completed *string
-	err := s.pool.QueryRow(ctx,
-		`SELECT id, tenant_id, file_id, status, stages_total, stages_done,
+	q := `SELECT id, tenant_id, file_id, status, stages_total, stages_done,
 		        to_char(created_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"'),
 		        to_char(completed_at,'YYYY-MM-DD"T"HH24:MI:SS"Z"')
-		 FROM jobs WHERE id=$1`, id).
+		 FROM jobs WHERE id=$1`
+	args := []any{id}
+	if tenantID != "" {
+		q += ` AND tenant_id=$2`
+		args = append(args, tenantID)
+	}
+	err := s.pool.QueryRow(ctx, q, args...).
 		Scan(&j.ID, &j.TenantID, &j.FileID, &j.Status, &j.StagesTotal,
 			&j.StagesDone, &j.CreatedAt, &completed)
 	if err != nil {
@@ -193,10 +223,15 @@ type FileView struct {
 	Status    string `json:"status"`
 }
 
-func (s *Service) GetFile(ctx context.Context, id string) (*FileView, error) {
+func (s *Service) GetFile(ctx context.Context, id, tenantID string) (*FileView, error) {
 	f := &FileView{}
-	err := s.pool.QueryRow(ctx,
-		`SELECT id, tenant_id, filename, mime, size, object_key, status FROM files WHERE id=$1`, id).
+	q := `SELECT id, tenant_id, filename, mime, size, object_key, status FROM files WHERE id=$1`
+	args := []any{id}
+	if tenantID != "" {
+		q += ` AND tenant_id=$2`
+		args = append(args, tenantID)
+	}
+	err := s.pool.QueryRow(ctx, q, args...).
 		Scan(&f.ID, &f.TenantID, &f.Filename, &f.MIME, &f.Size, &f.ObjectKey, &f.Status)
 	if err != nil {
 		return nil, fmt.Errorf("file not found: %w", err)

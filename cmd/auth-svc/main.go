@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -79,5 +78,4 @@ func main() {
 	}
 	pool.Close()
 	log.Info("auth-svc stopped")
-	_ = slog.Default()
 }

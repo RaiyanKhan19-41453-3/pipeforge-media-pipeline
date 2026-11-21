@@ -31,7 +31,7 @@ services:
   postgres:
     <<: *app
     image: postgres:16-alpine
-    mem_limit: 256m
+    mem_limit: 128m
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -60,8 +60,9 @@ services:
   redis:
     <<: *app
     image: redis:7-alpine
-    mem_limit: 96m
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "64mb", "--maxmemory-policy", "allkeys-lru"]
+    mem_limit: 48m
+    # noeviction: evicting an idempotency key would allow duplicate side effects.
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "32mb", "--maxmemory-policy", "noeviction"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -74,7 +75,7 @@ services:
     build:
       context: ..
       dockerfile: deploy/minio.Dockerfile
-    mem_limit: 256m
+    mem_limit: 128m
     environment:
       MINIO_ROOT_USER: ${MINIO_ROOT_USER}
       MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
@@ -93,7 +94,7 @@ services:
   kafka:
     <<: *app
     image: apache/kafka:3.8.0
-    mem_limit: 640m
+    mem_limit: 512m
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -110,7 +111,7 @@ services:
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
       KAFKA_LOG_DIRS: /var/lib/kafka/data
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
-      KAFKA_HEAP_OPTS: "-Xmx384M -Xms384M -Xss1M -XX:MaxMetaspaceSize=96M"
+      KAFKA_HEAP_OPTS: "-Xmx320M -Xms320M -Xss1M -XX:MaxMetaspaceSize=64M"
     volumes:
       - kafkadata:/var/lib/kafka/data
     healthcheck:
@@ -127,7 +128,7 @@ services:
       dockerfile: deploy/Dockerfile.service
       args:
         SERVICE: kafka-doctor
-    mem_limit: 128m
+    mem_limit: 64m
     restart: "no"
     depends_on:
       kafka:
@@ -136,7 +137,7 @@ services:
   prometheus:
     <<: *app
     image: prom/prometheus:v3.3.1
-    mem_limit: 256m
+    mem_limit: 96m
     volumes:
       - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - promdata:/prometheus
@@ -151,11 +152,20 @@ services:
       dockerfile: deploy/Dockerfile.service
       args:
         SERVICE: gateway
-    mem_limit: 128m
+    mem_limit: 48m
     profiles: ["core", "full", "billing"]
     ports:
       - "18080:8080"
-    depends_on: *infradep
+    depends_on:
+      <<: *infradep
+      auth-svc:
+        condition: service_started
+      ingest-svc:
+        condition: service_started
+      status-svc:
+        condition: service_started
+      webhook-svc:
+        condition: service_started
 
   auth-svc:
     <<: *app
@@ -164,7 +174,7 @@ services:
       dockerfile: deploy/Dockerfile.service
       args:
         SERVICE: auth-svc
-    mem_limit: 128m
+    mem_limit: 48m
     profiles: ["core", "full", "billing"]
     depends_on: *infradep
 
@@ -175,7 +185,7 @@ services:
       dockerfile: deploy/Dockerfile.service
       args:
         SERVICE: ingest-svc
-    mem_limit: 128m
+    mem_limit: 48m
     profiles: ["core", "full", "billing"]
     depends_on: *infradep
 
@@ -186,7 +196,7 @@ services:
       dockerfile: deploy/Dockerfile.service
       args:
         SERVICE: router-svc
-    mem_limit: 128m
+    mem_limit: 48m
     profiles: ["core", "full", "billing"]
     depends_on: *infradep
 
@@ -198,7 +208,7 @@ services:
       args:
         SERVICE: worker-thumbnail
         PACKAGES: "ffmpeg"
-    mem_limit: 192m
+    mem_limit: 128m
     profiles: ["core", "full", "billing"]
     depends_on: *infradep
 
@@ -210,7 +220,7 @@ services:
       args:
         SERVICE: worker-ocr
         PACKAGES: "tesseract-ocr tesseract-ocr-data-eng poppler-utils"
-    mem_limit: 192m
+    mem_limit: 128m
     profiles: ["core", "full", "billing"]
     depends_on: *infradep
 
@@ -221,7 +231,7 @@ services:
       dockerfile: deploy/Dockerfile.service
       args:
         SERVICE: status-svc
-    mem_limit: 128m
+    mem_limit: 48m
     profiles: ["core", "full", "billing"]
     depends_on: *infradep
 
@@ -232,10 +242,8 @@ services:
       dockerfile: deploy/Dockerfile.service
       args:
         SERVICE: webhook-svc
-    mem_limit: 128m
+    mem_limit: 48m
     profiles: ["core", "full", "billing"]
-    ports:
-      - "18082:8080"
     depends_on: *infradep
 
   worker-transcode:
@@ -246,7 +254,7 @@ services:
       args:
         SERVICE: worker-transcode
         PACKAGES: "ffmpeg"
-    mem_limit: 256m
+    mem_limit: 128m
     profiles: ["full"]
     depends_on: *infradep
 
@@ -257,10 +265,8 @@ services:
       dockerfile: deploy/Dockerfile.service
       args:
         SERVICE: billing-svc
-    mem_limit: 128m
+    mem_limit: 48m
     profiles: ["billing"]
-    ports:
-      - "18083:8080"
     depends_on: *infradep
 
   # One-shot integration test (only started explicitly with --profile test).
@@ -271,7 +277,7 @@ services:
       dockerfile: deploy/Dockerfile.service
       args:
         SERVICE: itest
-    mem_limit: 128m
+    mem_limit: 64m
     restart: "no"
     profiles: ["test"]
     depends_on: *infradep

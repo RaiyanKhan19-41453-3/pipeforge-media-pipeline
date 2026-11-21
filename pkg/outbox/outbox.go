@@ -25,9 +25,11 @@ type Event struct {
 	Payload []byte
 }
 
+// WithPending locks a batch of unpublished rows and invokes fn while the
+// transaction (and therefore the row locks) is held. fn should publish the
+// events; rows are marked published only if fn succeeds.
 type Store interface {
-	Pending(ctx context.Context, limit int) ([]Event, error)
-	MarkPublished(ctx context.Context, ids []int64) error
+	WithPending(ctx context.Context, limit int, fn func([]Event) error) error
 }
 
 type Publisher interface {
@@ -46,35 +48,54 @@ func Insert(ctx context.Context, tx pgx.Tx, topic, key string, payload any) erro
 	return err
 }
 
-// PGStore reads unpublished rows with SKIP LOCKED so multiple replicas are safe.
+// PGStore locks unpublished rows with SKIP LOCKED inside a transaction so
+// multiple relay replicas cannot publish the same event.
 type PGStore struct{ Pool *pgxpool.Pool }
 
-func (s *PGStore) Pending(ctx context.Context, limit int) ([]Event, error) {
-	rows, err := s.Pool.Query(ctx,
+func (s *PGStore) WithPending(ctx context.Context, limit int, fn func([]Event) error) error {
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	rows, err := tx.Query(ctx,
 		`SELECT id, topic, partition_key, payload FROM outbox
 		 WHERE published_at IS NULL ORDER BY id LIMIT $1 FOR UPDATE SKIP LOCKED`, limit)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer rows.Close()
-	var out []Event
+	var events []Event
 	for rows.Next() {
 		var e Event
 		if err := rows.Scan(&e.ID, &e.Topic, &e.Key, &e.Payload); err != nil {
-			return nil, err
+			rows.Close()
+			return err
 		}
-		out = append(out, e)
+		events = append(events, e)
 	}
-	return out, rows.Err()
-}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	if len(events) == 0 {
+		return tx.Commit(ctx)
+	}
+	if err := fn(events); err != nil {
+		return err // transaction rolls back; rows stay unpublished
+	}
 
-func (s *PGStore) MarkPublished(ctx context.Context, ids []int64) error {
-	if len(ids) == 0 {
-		return nil
+	ids := make([]int64, 0, len(events))
+	for _, e := range events {
+		ids = append(ids, e.ID)
 	}
-	_, err := s.Pool.Exec(ctx,
-		`UPDATE outbox SET published_at = now() WHERE id = ANY($1)`, ids)
-	return err
+	if _, err := tx.Exec(ctx,
+		`UPDATE outbox SET published_at = now()
+		 WHERE id = ANY($1) AND published_at IS NULL`, ids); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // KafkaPublisher publishes raw JSON payloads through a shared kafka.Writer.
@@ -103,25 +124,20 @@ func New(store Store, pub Publisher, log *slog.Logger) *Relay {
 
 // PublishPending publishes one batch and returns how many events were sent.
 func (r *Relay) PublishPending(ctx context.Context) (int, error) {
-	events, err := r.store.Pending(ctx, r.batch)
-	if err != nil {
-		return 0, fmt.Errorf("load pending events: %w", err)
-	}
-	if len(events) == 0 {
-		return 0, nil
-	}
-	published := make([]int64, 0, len(events))
-	for _, e := range events {
-		if err := r.pub.Publish(ctx, e.Topic, e.Key, e.Payload); err != nil {
-			// Leave the row unpublished; it will be retried on the next tick.
-			return len(published), fmt.Errorf("publish event %d: %w", e.ID, err)
+	sent := 0
+	err := r.store.WithPending(ctx, r.batch, func(events []Event) error {
+		for _, e := range events {
+			if err := r.pub.Publish(ctx, e.Topic, e.Key, e.Payload); err != nil {
+				return fmt.Errorf("publish event %d: %w", e.ID, err)
+			}
+			sent++
 		}
-		published = append(published, e.ID)
+		return nil
+	})
+	if err != nil {
+		return sent, fmt.Errorf("outbox batch: %w", err)
 	}
-	if err := r.store.MarkPublished(ctx, published); err != nil {
-		return len(published), fmt.Errorf("mark published: %w", err)
-	}
-	return len(published), nil
+	return sent, nil
 }
 
 func (r *Relay) Run(ctx context.Context) error {

@@ -33,6 +33,14 @@ func New(pool *pgxpool.Pool, log *slog.Logger) *Service {
 
 func (s *Service) Healthy(ctx context.Context) error { return s.pool.Ping(ctx) }
 
+// Recover requeues deliveries interrupted mid-send by a crash or restart.
+func (s *Service) Recover(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx,
+		`UPDATE deliveries SET status='failed', not_before=now()
+		 WHERE status='sending'`)
+	return err
+}
+
 func (s *Service) Register(ctx context.Context, tenantID, url, secret string) (string, error) {
 	id := uuid.NewString()
 	_, err := s.pool.Exec(ctx,
@@ -80,7 +88,14 @@ func (s *Service) HandleEvent(ctx context.Context, ev events.Event) error {
 
 // Dispatch sends due deliveries and applies exponential backoff (max 5 tries).
 func (s *Service) Dispatch(ctx context.Context) error {
-	rows, err := s.pool.Query(ctx,
+	// Claim deliveries inside a transaction so a second dispatcher replica
+	// cannot pick up the same rows (SKIP LOCKED is only held inside a tx).
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := tx.Query(ctx,
 		`SELECT id, url, secret, payload, attempt FROM deliveries
 		 WHERE status IN ('pending','failed') AND not_before <= now()
 		 ORDER BY not_before LIMIT 50 FOR UPDATE SKIP LOCKED`)
@@ -105,12 +120,22 @@ func (s *Service) Dispatch(ctx context.Context) error {
 	if err := rows.Err(); err != nil {
 		return err
 	}
-
-	for _, j := range jobs {
-		if _, err := s.pool.Exec(ctx,
-			`UPDATE deliveries SET status='sending' WHERE id=$1`, j.id); err != nil {
+	if len(jobs) > 0 {
+		ids := make([]string, 0, len(jobs))
+		for _, j := range jobs {
+			ids = append(ids, j.id)
+		}
+		if _, err := tx.Exec(ctx,
+			`UPDATE deliveries SET status='sending'
+			 WHERE id=ANY($1) AND status IN ('pending','failed')`, ids); err != nil {
 			return err
 		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+
+	for _, j := range jobs {
 		status, err := s.post(ctx, j.url, j.secret, j.payload)
 		if err != nil {
 			next := j.attempt + 1

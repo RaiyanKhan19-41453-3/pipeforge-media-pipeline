@@ -2,12 +2,12 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-COMPOSE=(docker compose -f deploy/docker-compose.yml --env-file .env --profile core --profile test)
+BASE=(docker compose -f deploy/docker-compose.yml --env-file .env --profile core)
 
 echo "==> Starting core stack"
-"${COMPOSE[@]}" up -d
+"${BASE[@]}" up -d
 
 echo "==> Running integration test"
-"${COMPOSE[@]}" run --rm itest
+"${BASE[@]}" --profile test run --rm itest
 
 echo "==> Integration test finished successfully"

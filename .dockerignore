@@ -1,0 +1,6 @@
+.git
+.gitignore
+.env
+*.log
+bin/
+media-pipeline-agent-prompt.md

@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -65,7 +66,11 @@ func main() {
 		}},
 	}
 
+	wgRelay := sync.WaitGroup{}
+	wgRelay.Add(1)
+	defer wgRelay.Wait()
 	go func() {
+		defer wgRelay.Done()
 		if err := relay.Run(ctx); err != nil {
 			log.Error("relay stopped", "error", err)
 		}
@@ -76,20 +81,23 @@ func main() {
 			log.Error("http server failed", "error", err)
 		}
 	}()
+	var wg sync.WaitGroup
+	defer wg.Wait() // finish in-flight messages before pool.Close() in defer
 	for _, s := range streams {
-		reader := kafka.NewReader(brokers, s.topic, s.group)
-		fn := s.fn
+		topic, group, fn := s.topic, s.group, s.fn
+		wg.Add(1)
 		go func() {
-			err := kafka.Consume(ctx, reader, log, func(c context.Context, m kafkago.Message) error {
+			defer wg.Done()
+			kafka.ConsumeForever(ctx, func() *kafkago.Reader {
+				return kafka.NewReader(brokers, topic, group)
+			}, log, func(c context.Context, m kafkago.Message) error {
 				ev, err := events.Decode(m.Value)
 				if err != nil {
-					return err
+					log.Warn("skipping malformed event", "topic", m.Topic, "error", err)
+					return nil
 				}
 				return fn(c, ev)
 			})
-			if err != nil {
-				log.Error("consumer stopped", "topic", s.topic, "error", err)
-			}
 		}()
 	}
 

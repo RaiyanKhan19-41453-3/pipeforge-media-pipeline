@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -63,21 +64,24 @@ func main() {
 			return svc.HandleStageFailure(c, e, "dead")
 		}},
 	}
+	var wg sync.WaitGroup
+	defer wg.Wait()
 	for _, s := range streams {
-		reader := kafka.NewReader(brokers, s.topic, s.group)
-		fn := s.fn
-		go func(topic string) {
-			err := kafka.Consume(ctx, reader, log, func(c context.Context, m kafkago.Message) error {
+		topic, group, fn := s.topic, s.group, s.fn
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			kafka.ConsumeForever(ctx, func() *kafkago.Reader {
+				return kafka.NewReader(brokers, topic, group)
+			}, log, func(c context.Context, m kafkago.Message) error {
 				ev, err := events.Decode(m.Value)
 				if err != nil {
-					return err
+					log.Warn("skipping malformed event", "topic", m.Topic, "error", err)
+					return nil
 				}
 				return fn(c, ev)
 			})
-			if err != nil {
-				log.Error("consumer stopped", "topic", topic, "error", err)
-			}
-		}(s.topic)
+		}()
 	}
 
 	go func() {

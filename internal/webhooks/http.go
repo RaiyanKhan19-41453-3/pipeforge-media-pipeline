@@ -5,29 +5,22 @@ import (
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/pipeforge/pipeforge/pkg/tenant"
 )
 
 func MountHTTP(r chi.Router, svc *Service) {
 	r.Post("/v1/webhooks", func(w http.ResponseWriter, req *http.Request) {
-		tenantID := req.Header.Get("X-Tenant-ID")
-		if tenantID == "" {
-			tenantID = req.URL.Query().Get("tenant_id")
-		}
+		// The tenant is always the authenticated one injected by the gateway;
+		// never trust a tenant_id supplied by the caller.
+		tenantID := tenant.From(req)
 		var in struct {
-			TenantID string `json:"tenant_id"`
-			URL      string `json:"url"`
-			Secret   string `json:"secret"`
+			URL    string `json:"url"`
+			Secret string `json:"secret"`
 		}
 		_ = json.NewDecoder(req.Body).Decode(&in)
-		if in.TenantID != "" {
-			tenantID = in.TenantID
-		}
-		if tenantID == "" || in.URL == "" {
-			http.Error(w, `{"error":"tenant_id and url required"}`, http.StatusBadRequest)
+		if tenantID == "" || in.URL == "" || in.Secret == "" {
+			http.Error(w, `{"error":"tenant_id, url and secret are required"}`, http.StatusBadRequest)
 			return
-		}
-		if in.Secret == "" {
-			in.Secret = "pf-webhook-secret"
 		}
 		id, err := svc.Register(req.Context(), tenantID, in.URL, in.Secret)
 		if err != nil {

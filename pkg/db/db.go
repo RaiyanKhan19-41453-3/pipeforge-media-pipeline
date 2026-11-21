@@ -18,7 +18,9 @@ func Connect(ctx context.Context, url string) (*pgxpool.Pool, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse database url: %w", err)
 	}
-	cfg.MaxConns = 8
+	// Seven service databases share one Postgres with max_connections=25.
+	// Keep each pool small so migrations and concurrent startups still fit.
+	cfg.MaxConns = 2
 	cfg.MinConns = 1
 	cfg.MaxConnLifetime = 30 * time.Minute
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)

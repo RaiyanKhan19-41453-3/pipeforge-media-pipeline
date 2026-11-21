@@ -42,7 +42,10 @@ func main() {
 		Redis:      rdb,
 		IngestURL:  config.Get("INGEST_URL", "http://ingest-svc:8080"),
 		StatusURL:  config.Get("STATUS_URL", "http://status-svc:8080"),
+		WebhookURL: config.Get("WEBHOOK_URL", "http://webhook-svc:8080"),
+		BillingURL: config.Get("BILLING_URL", "http://billing-svc:8080"),
 		RateLimit:  config.GetInt("RATE_LIMIT_PER_MIN", 120),
+		AuthCacheTTL: config.GetDuration("AUTH_CACHE_TTL", 5*time.Minute),
 		Log:        log,
 	})
 	base.Router.Mount("/", gwRouter)

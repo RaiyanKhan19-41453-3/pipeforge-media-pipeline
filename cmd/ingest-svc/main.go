@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -61,7 +62,11 @@ func main() {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if err := relay.Run(ctx); err != nil {
 			log.Error("relay stopped", "error", err)
 		}

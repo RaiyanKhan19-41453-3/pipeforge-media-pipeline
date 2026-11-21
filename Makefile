@@ -33,7 +33,7 @@ kafka-topics:
 	$(COMPOSE) exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
 
 test:
-	$(GO) bash -c 'go test ./...'
+	$(GO) bash -c 'go build -buildvcs=false ./... && go test -buildvcs=false ./...'
 
 test-integration:
 	bash scripts/test-integration.sh

@@ -2,6 +2,7 @@ package ingest
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -9,16 +10,14 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/pipeforge/pipeforge/internal/gateway"
+	"github.com/pipeforge/pipeforge/pkg/tenant"
 )
 
 func MountHTTP(r chi.Router, svc *Service, maxBytes int64) {
 	r.Post("/v1/files", func(w http.ResponseWriter, req *http.Request) {
-		tenantID := gateway.TenantID(req)
-		if tenantID == "" {
-			// The service can also be called directly in local dev.
-			tenantID = req.Header.Get("X-Tenant-ID")
-		}
+		// tenant.From also falls back to the X-Tenant-ID header for direct
+		// service calls during local development.
+		tenantID := tenant.From(req)
 		if tenantID == "" {
 			http.Error(w, `{"error":"no tenant"}`, http.StatusBadRequest)
 			return
@@ -29,10 +28,10 @@ func MountHTTP(r chi.Router, svc *Service, maxBytes int64) {
 			http.Error(w, `{"error":"expected multipart form"}`, http.StatusBadRequest)
 			return
 		}
-		var data []byte
+		var part io.ReadCloser
 		var filename, contentType string
 		for {
-			part, err := mr.NextPart()
+			p, err := mr.NextPart()
 			if err == io.EOF {
 				break
 			}
@@ -40,32 +39,23 @@ func MountHTTP(r chi.Router, svc *Service, maxBytes int64) {
 				http.Error(w, `{"error":"bad multipart"}`, http.StatusBadRequest)
 				return
 			}
-			if part.FormName() != "file" {
-				part.Close()
+			if p.FormName() != "file" {
+				p.Close()
 				continue
 			}
-			filename = filepath.Base(part.FileName())
+			filename = filepath.Base(p.FileName())
 			if filename == "." || filename == "" {
 				filename = "upload"
 			}
-			contentType = part.Header.Get("Content-Type")
-			buf, err := io.ReadAll(io.LimitReader(part, maxBytes+1))
-			part.Close()
-			if err != nil {
-				http.Error(w, `{"error":"read upload"}`, http.StatusBadRequest)
-				return
-			}
-			if int64(len(buf)) > maxBytes {
-				http.Error(w, `{"error":"file too large"}`, http.StatusRequestEntityTooLarge)
-				return
-			}
-			data = buf
+			contentType = p.Header.Get("Content-Type")
+			part = p
 			break
 		}
-		if len(data) == 0 {
+		if part == nil {
 			http.Error(w, `{"error":"empty file part"}`, http.StatusBadRequest)
 			return
 		}
+		defer part.Close()
 		if contentType == "" || contentType == "application/octet-stream" {
 			if guessed := mime.TypeByExtension(strings.ToLower(filepath.Ext(filename))); guessed != "" {
 				contentType = guessed
@@ -78,9 +68,17 @@ func MountHTTP(r chi.Router, svc *Service, maxBytes int64) {
 			contentType = strings.TrimSpace(contentType[:i])
 		}
 
-		fileID, objectKey, err := svc.Upload(req.Context(), tenantID, filename, contentType, data)
+		// Stream at most maxBytes+1 bytes; the extra byte signals oversize.
+		body := io.LimitReader(part, maxBytes+1)
+		fileID, objectKey, _, err := svc.UploadStream(req.Context(), tenantID, filename, contentType, body, maxBytes)
 		if err != nil {
-			http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusInternalServerError)
+			code := http.StatusInternalServerError
+			if errors.Is(err, ErrTooLarge) {
+				code = http.StatusRequestEntityTooLarge
+			} else if err.Error() == "empty upload" {
+				code = http.StatusBadRequest
+			}
+			http.Error(w, `{"error":"`+err.Error()+`"}`, code)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")

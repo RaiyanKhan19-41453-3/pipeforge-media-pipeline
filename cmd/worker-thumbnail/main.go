@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -73,7 +74,11 @@ func main() {
 			log.Error("http server failed", "error", err)
 		}
 	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
 		if err := runner.Run(ctx); err != nil {
 			log.Error("worker stopped", "error", err)
 		}

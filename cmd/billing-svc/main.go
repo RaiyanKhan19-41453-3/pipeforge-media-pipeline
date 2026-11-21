@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -45,18 +46,21 @@ func main() {
 	}
 
 	brokers := kafka.Brokers("kafka:9092")
-	reader := kafka.NewReader(brokers, events.StageCompleted, "billing")
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Add(1)
 	go func() {
-		err := kafka.Consume(ctx, reader, log, func(c context.Context, m kafkago.Message) error {
+		defer wg.Done()
+		kafka.ConsumeForever(ctx, func() *kafkago.Reader {
+			return kafka.NewReader(brokers, events.StageCompleted, "billing")
+		}, log, func(c context.Context, m kafkago.Message) error {
 			ev, err := events.Decode(m.Value)
 			if err != nil {
-				return err
+				log.Warn("skipping malformed event", "topic", m.Topic, "error", err)
+				return nil
 			}
 			return svc.HandleStageCompleted(c, ev)
 		})
-		if err != nil {
-			log.Error("consumer stopped", "error", err)
-		}
 	}()
 
 	go func() {

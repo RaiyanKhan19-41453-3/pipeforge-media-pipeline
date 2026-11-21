@@ -43,26 +43,37 @@ func main() {
 		fail("encode jpeg: %v", err)
 	}
 
-	body := &bytes.Buffer{}
-	mw := multipart.NewWriter(body)
-	part, err := mw.CreateFormFile("file", "integration.jpg")
-	if err != nil {
-		fail("multipart: %v", err)
-	}
-	part.Write(jb.Bytes())
-	mw.Close()
+	var respBody []byte
+	for attempt := 0; attempt < 10; attempt++ {
+		body := &bytes.Buffer{}
+		mw := multipart.NewWriter(body)
+		part, err := mw.CreateFormFile("file", "integration.jpg")
+		if err != nil {
+			fail("multipart: %v", err)
+		}
+		part.Write(jb.Bytes())
+		mw.Close()
 
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, gateway+"/v1/files", body)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	req.Header.Set("X-API-Key", demoKey)
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		fail("upload: %v", err)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, gateway+"/v1/files", body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("X-API-Key", demoKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			fail("upload: %v", err)
+		}
+		respBody, _ = io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusAccepted {
+			break
+		}
+		if resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusServiceUnavailable {
+			fail("upload status %d: %s", resp.StatusCode, string(respBody))
+		}
+		// Upstream containers may still be starting; retry with backoff.
+		time.Sleep(2 * time.Second)
 	}
-	respBody, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusAccepted {
-		fail("upload status %d: %s", resp.StatusCode, string(respBody))
+	if len(respBody) == 0 || !bytes.Contains(respBody, []byte("file_id")) {
+		fail("upload did not succeed: %s", string(respBody))
 	}
 	var uploaded struct {
 		FileID string `json:"file_id"`

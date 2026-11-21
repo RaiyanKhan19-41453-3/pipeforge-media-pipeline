@@ -4,7 +4,6 @@ package authclient
 import (
 	"context"
 	"fmt"
-	"time"
 
 	authpb "github.com/pipeforge/pipeforge/gen/auth"
 	"google.golang.org/grpc"
@@ -17,13 +16,11 @@ type Client struct {
 }
 
 func New(addr string) (*Client, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	// grpc.NewClient is non-blocking; the first RPC fails fast if auth-svc is down.
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	if err != nil {
 		return nil, fmt.Errorf("auth grpc dial: %w", err)
 	}
-	_ = ctx
 	return &Client{conn: conn, c: authpb.NewAuthServiceClient(conn)}, nil
 }
 

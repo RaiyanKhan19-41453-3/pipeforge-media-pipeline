@@ -15,8 +15,30 @@ func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
 func (s *Service) Healthy(ctx context.Context) error { return s.pool.Ping(ctx) }
 
 func (s *Service) HandleStageCompleted(ctx context.Context, ev events.Event) error {
-	period := time.Now().UTC().Format("2006-01")
-	_, err := s.pool.Exec(ctx,
+	ts := ev.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	period := ts.UTC().Format("2006-01")
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	// A redelivered stage.completed must not be metered twice.
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO metered_events (event_id, tenant_id) VALUES ($1, $2)
+		 ON CONFLICT (event_id) DO NOTHING`, ev.EventID, ev.TenantID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil
+	}
+
+	_, err = tx.Exec(ctx,
 		`INSERT INTO usage (tenant_id, period, bytes_processed, seconds_processed, events)
 		 VALUES ($1,$2,$3,$4,1)
 		 ON CONFLICT (tenant_id, period) DO UPDATE SET
@@ -24,7 +46,10 @@ func (s *Service) HandleStageCompleted(ctx context.Context, ev events.Event) err
 		   seconds_processed = usage.seconds_processed + EXCLUDED.seconds_processed,
 		   events = usage.events + 1`,
 		ev.TenantID, period, ev.Size, int64(ev.DurationSec))
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 type Usage struct {

@@ -34,7 +34,11 @@ func New(endpoint, accessKey, secretKey, bucket string, secure bool) (*Client, e
 	}
 	if !exists {
 		if err := mc.MakeBucket(ctx, bucket, minio.MakeBucketOptions{}); err != nil {
-			return nil, fmt.Errorf("create bucket: %w", err)
+			// Another service may have created it concurrently.
+			code := minio.ToErrorResponse(err).Code
+			if code != "BucketAlreadyOwnedByYou" && code != "BucketAlreadyExists" {
+				return nil, fmt.Errorf("create bucket: %w", err)
+			}
 		}
 	}
 	return c, nil
@@ -65,6 +69,10 @@ func (c *Client) GetBytes(ctx context.Context, key string) ([]byte, error) {
 // DownloadTo is used by workers that need a transient local file for ffmpeg/tesseract.
 func (c *Client) DownloadTo(ctx context.Context, key, destPath string) error {
 	return c.mc.FGetObject(ctx, c.Bucket, key, destPath, minio.GetObjectOptions{})
+}
+
+func (c *Client) Remove(ctx context.Context, key string) error {
+	return c.mc.RemoveObject(ctx, c.Bucket, key, minio.RemoveObjectOptions{})
 }
 
 func (c *Client) List(ctx context.Context, prefix string) ([]string, error) {

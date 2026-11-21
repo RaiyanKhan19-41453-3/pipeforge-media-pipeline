@@ -30,8 +30,10 @@ Endpoints (local):
 | `http://localhost:18080` | gateway (all API traffic) |
 | `http://localhost:19001` | MinIO console (`pipeforge` / `pipeforge123`) |
 | `http://localhost:19090` | Prometheus |
-| `http://localhost:18082` | webhook endpoint registration |
-| `http://localhost:18083` | billing usage (billing profile) |
+
+Webhook registration (`POST /v1/webhooks`) and usage (`GET /v1/usage`) go through the
+gateway with an API key; the webhook and billing services are not exposed on the host.
+The auth-svc provisioning endpoints are reachable only inside the compose network.
 
 Host ports are offset from the container ports (8080/9000/9001/9090) because development
 machines often already have those ports taken by other projects. Inside the compose
@@ -104,16 +106,17 @@ All routes go through the gateway and require `X-API-Key` (or `Authorization: Be
 | `GET` | `/v1/files/{id}` | file record from the status read model |
 | `GET` | `/v1/jobs` | recent jobs (optionally `?tenant_id=`) |
 | `GET` | `/v1/jobs/{id}` | job detail including per-stage status, attempts and artifact keys |
+| `POST` | `/v1/webhooks` | register `{url, secret}` for the authenticated tenant |
+| `GET` | `/v1/usage` | monthly usage for the authenticated tenant (billing profile) |
 
-Direct (non-gateway) service endpoints:
+Internal-only auth-svc provisioning endpoints (not exposed on the host; restrict
+network access to the compose network):
 
-| Method | Path | Service | Description |
-|---|---|---|---|
-| `POST` | `/v1/tenants` | auth-svc | create tenant `{name}` |
-| `POST` | `/v1/keys` | auth-svc | issue key `{tenant_id, name}` — plaintext returned once |
-| `DELETE` | `/v1/keys/{id}` | auth-svc | revoke key |
-| `POST` | `/v1/webhooks` | webhook-svc | register `{tenant_id, url, secret}` |
-| `GET` | `/v1/usage` | billing-svc | monthly usage per tenant |
+| Method | Path | Description |
+|---|---|---|
+| `POST` | `/v1/tenants` | create tenant `{name}` |
+| `POST` | `/v1/keys` | issue key `{tenant_id, name}` — plaintext returned once |
+| `DELETE` | `/v1/keys/{id}` | revoke key |
 
 Every service exposes `/healthz`, `/readyz` and Prometheus `/metrics` on port 8080
 (auth-svc also serves gRPC on 9090).
@@ -140,16 +143,27 @@ up to 5 attempts, then are marked `dead` in the `webhooks` database.
 - **Event envelope:** one JSON struct for every topic; large data (files, OCR text) is
   referenced by key/ref, never carried on Kafka.
 - **Idempotency:** Redis `SETNX` on `(stage, stage_id, attempt)` before side effects;
-  jobs/stages use unique constraints. Failure always commits the consumed offset after
-  publishing a `stage.retry` / `stage.dlq` event, so retries are explicit rather than
-  redelivery-driven. Trade-off: a crash between `SETNX` and side effect delays that
-  attempt until the 1h idempotency key expires.
+  jobs/stages and billing events use DB unique constraints. A handler failure stops the
+  consumer and is redelivered from the last committed offset; successful handlers publish
+  an explicit `stage.retry` / `stage.dlq` event. On any failure the SETNX key is released
+  (using a context that survives cancellation) so redelivery can retry. Redis uses
+  `noeviction` so idempotency keys are never silently dropped.
+- **At-least-once duplicates:** a failed outbox batch can republish already-sent events.
+  Every consumer is idempotent, so this is safe; it is not exactly-once.
 - **Kafka topic creation:** `kafka-init` one-shot runs `kafka-doctor` before any service
   starts; broker auto-create is also enabled as a fallback.
 - **MinIO image:** built from source in Docker because the official image is no longer
   published on Docker Hub.
-- **Container memory:** `mem_limit` on every container; Kafka JVM heap capped at 384 MB,
-  Postgres `shared_buffers=64MB` / `max_connections=25`. Total stack ≈ 1.4 GB.
+- **Container memory:** `mem_limit` on every container; sum of core-profile limits ≈ 1.5 GB
+  (measured steady-state usage ≈ 350 MB). Kafka JVM heap is capped at 320 MB, Postgres
+  uses `shared_buffers=64MB` / `max_connections=25`, and each service pool is capped at 2
+  connections so all seven databases fit in 25 connections.
+- **Auth cache:** the gateway caches successful key checks in Redis for 5 minutes, so a
+  revoked key can still be accepted for up to 5 minutes. Shorten `AUTH_CACHE_TTL` in code
+  if immediate revocation is required.
+- **Tenant scoping:** job/file reads and webhook/usage writes use the tenant id injected by
+  the gateway; caller-supplied tenant ids are ignored. Auth-svc provisioning endpoints are
+  internal-only and must be network-restricted.
 
 ## Build phases
 

@@ -26,7 +26,9 @@ build_service ingest-svc
 build_service router-svc
 build_service status-svc
 build_service webhook-svc
+build_service billing-svc
 build_worker worker-thumbnail "ffmpeg"
 build_worker worker-ocr "tesseract-ocr tesseract-ocr-data-eng poppler-utils"
+build_worker worker-transcode "ffmpeg"
 build_service itest
 echo "ALL IMAGES BUILT"

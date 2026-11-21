@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/pipeforge/pipeforge/pkg/events"
@@ -43,32 +44,43 @@ func (r *Runner) Run(ctx context.Context) error {
 	if r.MaxAttempts < 1 {
 		r.MaxAttempts = 5
 	}
-	readerReq := kafka.NewReader(r.Brokers, requestedTopic(r.Stage), "worker-"+r.Stage)
-	readerRetry := kafka.NewReader(r.Brokers, events.StageRetry, "worker-"+r.Stage+"-retry")
+	stage, brokers := r.Stage, r.Brokers
+	var wg sync.WaitGroup
+	wg.Add(2)
+	defer wg.Wait() // finish in-flight message before clients are closed in main
 
-	errCh := make(chan error, 2)
 	go func() {
-		errCh <- kafka.Consume(ctx, readerReq, r.Log, func(c context.Context, m kafkago.Message) error {
+		defer wg.Done()
+		kafka.ConsumeForever(ctx, func() *kafkago.Reader {
+			return kafka.NewReader(brokers, requestedTopic(stage), "worker-"+stage)
+		}, r.Log, func(c context.Context, m kafkago.Message) error {
 			ev, err := events.Decode(m.Value)
 			if err != nil {
-				return err
+				r.Log.Warn("skipping malformed event", "topic", m.Topic, "error", err)
+				return nil
 			}
 			return r.process(c, ev)
 		})
 	}()
 	go func() {
-		errCh <- kafka.Consume(ctx, readerRetry, r.Log, func(c context.Context, m kafkago.Message) error {
+		defer wg.Done()
+		kafka.ConsumeForever(ctx, func() *kafkago.Reader {
+			return kafka.NewReader(brokers, events.StageRetry, "worker-"+stage+"-retry")
+		}, r.Log, func(c context.Context, m kafkago.Message) error {
 			ev, err := events.Decode(m.Value)
 			if err != nil {
-				return err
+				r.Log.Warn("skipping malformed event", "topic", m.Topic, "error", err)
+				return nil
 			}
-			if ev.Stage != r.Stage {
+			if ev.Stage != stage {
 				return nil // another worker's retry, fanned out to us
 			}
 			if wait := time.Until(time.Unix(0, ev.NotBefore)); wait > 0 {
 				select {
 				case <-ctx.Done():
-					return nil
+					// Return an error so the offset is NOT committed; the
+					// retry event will be redelivered after restart.
+					return ctx.Err()
 				case <-time.After(wait):
 				}
 			}
@@ -76,12 +88,8 @@ func (r *Runner) Run(ctx context.Context) error {
 		})
 	}()
 
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-errCh:
-		return err
-	}
+	<-ctx.Done()
+	return nil
 }
 
 func (r *Runner) process(ctx context.Context, ev events.Event) error {
@@ -97,19 +105,35 @@ func (r *Runner) process(ctx context.Context, ev events.Event) error {
 		r.Log.Debug("duplicate event skipped", "stage_id", ev.StageID, "attempt", ev.Attempt)
 		return nil
 	}
+	// Cleanup must work even when the request context was cancelled.
+	releaseKey := func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_ = r.Redis.Del(cleanupCtx, idemKey).Err()
+	}
 
-	updated, err := r.Handle(ctx, ev)
-	if err == nil {
+	updated, handleErr := r.Handle(ctx, ev)
+	if handleErr == nil {
 		done := updated
 		done.Type = events.StageCompleted
 		done.Error = ""
-		return kafka.Publish(ctx, r.Writer, events.StageCompleted, ev.FileID, done)
+		if pubErr := kafka.Publish(ctx, r.Writer, events.StageCompleted, ev.FileID, done); pubErr != nil {
+			// Release the key so redelivery retries the publish instead of
+			// silently skipping an already-completed stage.
+			releaseKey()
+			return pubErr
+		}
+		return nil
 	}
 
-	r.Log.Warn("stage failed", "stage", r.Stage, "stage_id", ev.StageID, "error", err)
+	// Release the key: a retry carries a new attempt number, and if publishing
+	// the failure event itself fails, redelivery must be able to try again.
+	releaseKey()
+
+	r.Log.Warn("stage failed", "stage", r.Stage, "stage_id", ev.StageID, "error", handleErr)
 	failed := ev
 	failed.Type = events.StageFailed
-	failed.Error = err.Error()
+	failed.Error = handleErr.Error()
 	if pubErr := kafka.Publish(ctx, r.Writer, events.StageFailed, ev.FileID, failed); pubErr != nil {
 		return pubErr
 	}
@@ -117,14 +141,14 @@ func (r *Runner) process(ctx context.Context, ev events.Event) error {
 	if ev.Attempt >= r.MaxAttempts {
 		dlq := ev
 		dlq.Type = events.StageDLQ
-		dlq.Error = err.Error()
+		dlq.Error = handleErr.Error()
 		return kafka.Publish(ctx, r.Writer, events.StageDLQ, ev.FileID, dlq)
 	}
 
 	retry := ev
 	retry.Type = events.StageRetry
 	retry.Attempt = ev.Attempt + 1
-	retry.Error = err.Error()
+	retry.Error = handleErr.Error()
 	backoff := time.Duration(1<<uint(retry.Attempt-1)) * time.Second
 	retry.NotBefore = time.Now().Add(backoff).UnixNano()
 	return kafka.Publish(ctx, r.Writer, events.StageRetry, ev.FileID, retry)

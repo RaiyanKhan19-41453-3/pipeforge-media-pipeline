@@ -2,7 +2,9 @@ package ingest
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"path"
 	"strings"
 
@@ -12,6 +14,8 @@ import (
 	"github.com/pipeforge/pipeforge/pkg/outbox"
 	"github.com/pipeforge/pipeforge/pkg/storage"
 )
+
+var ErrTooLarge = errors.New("file too large")
 
 type Service struct {
 	pool    *pgxpool.Pool
@@ -24,9 +28,21 @@ func New(pool *pgxpool.Pool, st *storage.Client) *Service {
 
 func (s *Service) Healthy(ctx context.Context) error { return s.pool.Ping(ctx) }
 
-// Upload stores the bytes in MinIO and, in ONE transaction, records the file
-// and the outbox event. The relay publishes file.uploaded after commit.
-func (s *Service) Upload(ctx context.Context, tenantID, filename, mime string, data []byte) (string, string, error) {
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+// UploadStream streams the multipart part straight to MinIO (size -1 lets
+// minio-go use a transient multipart upload) and, in ONE transaction, records
+// the file and the outbox event. The relay publishes file.uploaded after commit.
+func (s *Service) UploadStream(ctx context.Context, tenantID, filename, mime string, r io.Reader, maxBytes int64) (string, string, int64, error) {
 	fileID := uuid.NewString()
 	clean := path.Base(strings.ReplaceAll(filename, "\\", "/"))
 	if clean == "." || clean == "/" || clean == "" {
@@ -34,8 +50,17 @@ func (s *Service) Upload(ctx context.Context, tenantID, filename, mime string, d
 	}
 	objectKey := fmt.Sprintf("%s/%s/%s", tenantID, fileID, clean)
 
-	if err := s.storage.Put(ctx, objectKey, data, mime); err != nil {
-		return "", "", fmt.Errorf("store object: %w", err)
+	cr := &countingReader{r: r}
+	if err := s.storage.PutReader(ctx, objectKey, cr, -1, mime); err != nil {
+		return "", "", 0, fmt.Errorf("store object: %w", err)
+	}
+	if cr.n == 0 {
+		_ = s.storage.Remove(ctx, objectKey)
+		return "", "", 0, errors.New("empty upload")
+	}
+	if cr.n > maxBytes {
+		_ = s.storage.Remove(ctx, objectKey)
+		return "", "", 0, ErrTooLarge
 	}
 
 	ev := events.New(events.FileUploaded, tenantID)
@@ -44,25 +69,26 @@ func (s *Service) Upload(ctx context.Context, tenantID, filename, mime string, d
 	ev.ObjectKey = objectKey
 	ev.Filename = clean
 	ev.MIME = mime
-	ev.Size = int64(len(data))
+	ev.Size = cr.n
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return "", "", err
+		_ = s.storage.Remove(ctx, objectKey)
+		return "", "", 0, err
 	}
 	defer tx.Rollback(ctx)
 
 	if _, err := tx.Exec(ctx,
 		`INSERT INTO files (id, tenant_id, object_key, filename, mime, size)
 		 VALUES ($1, $2, $3, $4, $5, $6)`,
-		fileID, tenantID, objectKey, clean, mime, len(data)); err != nil {
-		return "", "", fmt.Errorf("insert file: %w", err)
+		fileID, tenantID, objectKey, clean, mime, cr.n); err != nil {
+		return "", "", 0, fmt.Errorf("insert file: %w", err)
 	}
 	if err := outbox.Insert(ctx, tx, events.FileUploaded, tenantID, ev); err != nil {
-		return "", "", fmt.Errorf("insert outbox event: %w", err)
+		return "", "", 0, fmt.Errorf("insert outbox event: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return "", "", fmt.Errorf("commit: %w", err)
+		return "", "", 0, fmt.Errorf("commit: %w", err)
 	}
-	return fileID, objectKey, nil
+	return fileID, objectKey, cr.n, nil
 }

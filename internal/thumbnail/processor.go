@@ -31,11 +31,11 @@ type Processor struct {
 func (p *Processor) Process(ctx context.Context, ev events.Event) ([]string, error) {
 	var src image.Image
 	if strings.HasPrefix(ev.MIME, "video/") {
-		frame, err := p.firstFrame(ctx, ev)
+		frame, dir, err := p.firstFrame(ctx, ev)
 		if err != nil {
 			return nil, err
 		}
-		defer os.Remove(frame)
+		defer os.RemoveAll(dir)
 		f, err := os.Open(frame)
 		if err != nil {
 			return nil, err
@@ -93,22 +93,22 @@ func fit(src image.Image, max int) image.Image {
 	return dst
 }
 
-func (p *Processor) firstFrame(ctx context.Context, ev events.Event) (string, error) {
-	dir, err := os.MkdirTemp(p.TmpDir, "pf-thumb-")
+func (p *Processor) firstFrame(ctx context.Context, ev events.Event) (frame, dir string, err error) {
+	dir, err = os.MkdirTemp(p.TmpDir, "pf-thumb-")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	in := filepath.Join(dir, "input")
 	out := filepath.Join(dir, "frame.png")
 	if err := p.Storage.DownloadTo(ctx, ev.ObjectKey, in); err != nil {
 		os.RemoveAll(dir)
-		return "", err
+		return "", "", err
 	}
 	cmd := exec.CommandContext(ctx, "ffmpeg", "-y", "-loglevel", "error",
 		"-i", in, "-frames:v", "1", out)
 	if b, err := cmd.CombinedOutput(); err != nil {
 		os.RemoveAll(dir)
-		return "", fmt.Errorf("ffmpeg first frame: %v: %s", err, string(b))
+		return "", "", fmt.Errorf("ffmpeg first frame: %v: %s", err, string(b))
 	}
-	return out, nil
+	return out, dir, nil
 }
