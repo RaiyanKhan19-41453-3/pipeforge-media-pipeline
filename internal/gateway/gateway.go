@@ -32,6 +32,13 @@ type Config struct {
 
 func NewRouter(cfg Config) chi.Router {
 	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			// Never let a caller choose its tenant; only the gateway does.
+			req.Header.Del("X-Tenant-ID")
+			next.ServeHTTP(w, req)
+		})
+	})
 	r.Use(cfg.authMiddleware)
 	r.Use(cfg.rateLimitMiddleware)
 

@@ -24,9 +24,19 @@ func (s *Service) HandleFileUpload(ctx context.Context, ev events.Event) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.pool.Exec(ctx,
+	tag, err := s.pool.Exec(ctx,
 		`INSERT INTO jobs (id, tenant_id, file_id, status) VALUES ($1,$2,$3,'uploaded')
 		 ON CONFLICT (id) DO NOTHING`, ev.JobID, ev.TenantID, ev.FileID)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	// Stage events may have been processed before file.uploaded (different
+	// topics); reconcile counters from whatever stage rows already exist.
+	_, err = s.pool.Exec(ctx,
+		`UPDATE jobs SET
+		   stages_total = (SELECT count(*) FROM stages WHERE job_id=$1),
+		   stages_done = (SELECT count(*) FROM stages WHERE job_id=$1 AND status='completed')
+		 WHERE id=$1`, ev.JobID)
 	return err
 }
 
@@ -36,6 +46,10 @@ func (s *Service) HandleRequested(ctx context.Context, ev events.Event) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	// Lock order must match HandleStageCompleted (job row first, then stage
+	// row) or concurrent requested/completed events can deadlock.
+	var dummy string
+	_ = tx.QueryRow(ctx, `SELECT id FROM jobs WHERE id=$1 FOR UPDATE`, ev.JobID).Scan(&dummy)
 	tag, err := tx.Exec(ctx,
 		`INSERT INTO stages (id, job_id, file_id, stage, status)
 		 VALUES ($1,$2,$3,$4,'pending') ON CONFLICT (id) DO NOTHING`,
@@ -99,7 +113,8 @@ func (s *Service) HandleStageFailure(ctx context.Context, ev events.Event, statu
 		`INSERT INTO stages (id, job_id, file_id, stage, status, attempt, error, updated_at)
 		 VALUES ($1,$2,$3,$4,$5,$6,$7,now())
 		 ON CONFLICT (id) DO UPDATE SET status=EXCLUDED.status, attempt=EXCLUDED.attempt,
-		   error=EXCLUDED.error, updated_at=now()`,
+		   error=EXCLUDED.error, updated_at=now()
+		 WHERE stages.status <> 'dead'`,
 		ev.StageID, ev.JobID, ev.FileID, ev.Stage, status, ev.Attempt, ev.Error)
 	return err
 }

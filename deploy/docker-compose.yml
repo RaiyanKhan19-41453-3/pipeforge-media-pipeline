@@ -52,7 +52,9 @@ services:
       - pgdata:/var/lib/postgresql/data
       - ./postgres-init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      # TCP check (no -h would use the socket-only init server and report
+      # healthy before /docker-entrypoint-initdb.d has created the databases).
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -129,7 +131,7 @@ services:
       args:
         SERVICE: kafka-doctor
     mem_limit: 64m
-    restart: "no"
+    restart: on-failure:5
     depends_on:
       kafka:
         condition: service_healthy

@@ -128,7 +128,7 @@ func (s *Service) HandleStageFailure(ctx context.Context, ev events.Event, statu
 
 	if _, err := tx.Exec(ctx,
 		`UPDATE stages SET status=$1, attempt=$2, error=$3, updated_at=now()
-		 WHERE id=$4`, status, ev.Attempt, ev.Error, ev.StageID); err != nil {
+		 WHERE id=$4 AND status<>'dead'`, status, ev.Attempt, ev.Error, ev.StageID); err != nil {
 		return err
 	}
 	if status != "dead" {

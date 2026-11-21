@@ -5,6 +5,7 @@ package worker
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -104,19 +105,30 @@ func (r *Runner) process(ctx context.Context, ev events.Event) error {
 		ev.Attempt = 1
 	}
 	idemKey := fmt.Sprintf("pf:idem:%s:%s:%d", r.Stage, ev.StageID, ev.Attempt)
+	resultKey := idemKey + ":result"
 	ok, err := r.Redis.SetNX(ctx, idemKey, "1", time.Hour).Result()
 	if err != nil {
 		return fmt.Errorf("idempotency check: %w", err)
 	}
 	if !ok {
-		r.Log.Debug("duplicate event skipped", "stage_id", ev.StageID, "attempt", ev.Attempt)
-		return nil
+		// A previous claim may have finished the side effects but died before
+		// publishing stage.completed. If the result was cached, just republish.
+		if cached, getErr := r.Redis.Get(ctx, resultKey).Bytes(); getErr == nil && len(cached) > 0 {
+			var done events.Event
+			if json.Unmarshal(cached, &done) == nil {
+				r.Log.Debug("republishing cached completion", "stage_id", ev.StageID)
+				return kafka.Publish(ctx, r.Writer, events.StageCompleted, ev.FileID, done)
+			}
+		}
+		// No result: the claim died before finishing. Release it and redeliver.
+		r.Log.Warn("releasing stale idempotency claim", "stage_id", ev.StageID)
+		_ = r.Redis.Del(ctx, resultKey).Err()
 	}
 	// Cleanup must work even when the request context was cancelled.
 	releaseKey := func() {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
-		_ = r.Redis.Del(cleanupCtx, idemKey).Err()
+		_ = r.Redis.Del(cleanupCtx, idemKey, resultKey).Err()
 	}
 
 	updated, handleErr := r.Handle(ctx, ev)
@@ -124,16 +136,18 @@ func (r *Runner) process(ctx context.Context, ev events.Event) error {
 		done := updated
 		done.Type = events.StageCompleted
 		done.Error = ""
+		if payload, marshalErr := json.Marshal(done); marshalErr == nil {
+			// Cache first: a crash before the Kafka publish can then be
+			// recovered by republishing this exact completion on redelivery.
+			_ = r.Redis.Set(ctx, resultKey, payload, time.Hour).Err()
+		}
 		if pubErr := kafka.Publish(ctx, r.Writer, events.StageCompleted, ev.FileID, done); pubErr != nil {
-			// Release the key so redelivery retries the publish instead of
-			// silently skipping an already-completed stage.
-			releaseKey()
-			return pubErr
+			return pubErr // keys intentionally kept for recovery
 		}
 		return nil
 	}
 
-	// Release the key: a retry carries a new attempt number, and if publishing
+	// Release the keys: a retry carries a new attempt number, and if publishing
 	// the failure event itself fails, redelivery must be able to try again.
 	releaseKey()
 

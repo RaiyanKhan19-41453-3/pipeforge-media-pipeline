@@ -24,6 +24,13 @@ type Service struct {
 	client *http.Client
 }
 
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "...(truncated)"
+}
+
 func New(pool *pgxpool.Pool, log *slog.Logger) *Service {
 	return &Service{
 		pool: pool, log: log,
@@ -97,7 +104,8 @@ func (s *Service) Dispatch(ctx context.Context) error {
 	defer tx.Rollback(ctx)
 	rows, err := tx.Query(ctx,
 		`SELECT id, url, secret, payload, attempt FROM deliveries
-		 WHERE status IN ('pending','failed') AND not_before <= now()
+		 WHERE (status IN ('pending','failed') AND not_before <= now())
+		    OR (status='sending' AND not_before < now() - interval '60 seconds')
 		 ORDER BY not_before LIMIT 50 FOR UPDATE SKIP LOCKED`)
 	if err != nil {
 		return err
@@ -127,7 +135,7 @@ func (s *Service) Dispatch(ctx context.Context) error {
 		}
 		if _, err := tx.Exec(ctx,
 			`UPDATE deliveries SET status='sending'
-			 WHERE id=ANY($1) AND status IN ('pending','failed')`, ids); err != nil {
+			 WHERE id=ANY($1) AND status IN ('pending','failed','sending')`, ids); err != nil {
 			return err
 		}
 	}
@@ -140,20 +148,26 @@ func (s *Service) Dispatch(ctx context.Context) error {
 		if err != nil {
 			next := j.attempt + 1
 			if next >= 5 {
-				_, _ = s.pool.Exec(ctx,
+				if _, dbErr := s.pool.Exec(ctx,
 					`UPDATE deliveries SET status='dead', attempt=$1, last_error=$2 WHERE id=$3`,
-					next, err.Error(), j.id)
+					next, truncate(err.Error(), 2000), j.id); dbErr != nil {
+					return fmt.Errorf("mark webhook dead: %w", dbErr)
+				}
 				s.log.Warn("webhook dead-lettered", "id", j.id, "error", err)
 			} else {
 				delay := time.Duration(1<<uint(next-1)) * time.Second
-				_, _ = s.pool.Exec(ctx,
+				if _, dbErr := s.pool.Exec(ctx,
 					`UPDATE deliveries SET status='failed', attempt=$1, not_before=$2, last_error=$3 WHERE id=$4`,
-					next, time.Now().Add(delay), err.Error(), j.id)
+					next, time.Now().Add(delay), truncate(err.Error(), 2000), j.id); dbErr != nil {
+					return fmt.Errorf("reschedule webhook: %w", dbErr)
+				}
 			}
 			continue
 		}
-		_, _ = s.pool.Exec(ctx,
-			`UPDATE deliveries SET status='delivered', attempt=attempt+1 WHERE id=$1`, j.id)
+		if _, dbErr := s.pool.Exec(ctx,
+			`UPDATE deliveries SET status='delivered', attempt=attempt+1 WHERE id=$1`, j.id); dbErr != nil {
+			return fmt.Errorf("mark webhook delivered: %w", dbErr)
+		}
 		s.log.Info("webhook delivered", "id", j.id, "http_status", status)
 	}
 	return nil

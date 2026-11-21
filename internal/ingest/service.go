@@ -88,6 +88,7 @@ func (s *Service) UploadStream(ctx context.Context, tenantID, filename, mime str
 		return "", "", 0, fmt.Errorf("insert outbox event: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
+		_ = s.storage.Remove(ctx, objectKey)
 		return "", "", 0, fmt.Errorf("commit: %w", err)
 	}
 	return fileID, objectKey, cr.n, nil

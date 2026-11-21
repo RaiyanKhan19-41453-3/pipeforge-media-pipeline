@@ -1,11 +1,12 @@
 COMPOSE := COMPOSE_PARALLEL_LIMIT=1 docker compose -f deploy/docker-compose.yml --env-file .env
+ALL_PROFILES := --profile core --profile full --profile billing --profile test
 GO := docker run --rm -v $(CURDIR):/src -v pipeforge-gomod:/go/pkg/mod -w /src -e GOPROXY=https://proxy.golang.org,direct golang:1.23-bookworm
 
 .PHONY: dev up-core up-full up-billing down logs doctor kafka-topics test test-integration proto clean
 
 dev: up-core
-	@echo "Pipeforge core is up. Gateway: http://localhost:8080"
-	@$(COMPOSE) logs -f gateway router-svc worker-thumbnail worker-ocr
+	@echo "Pipeforge core is up. Gateway: http://localhost:18080"
+	@$(COMPOSE) $(ALL_PROFILES) logs -f gateway router-svc worker-thumbnail worker-ocr
 
 up-core:
 	$(COMPOSE) --profile core up -d
@@ -20,10 +21,10 @@ build:
 	bash scripts/build-images.sh
 
 down:
-	$(COMPOSE) --profile core --profile full --profile billing --profile test down
+	$(COMPOSE) $(ALL_PROFILES) down
 
 logs:
-	$(COMPOSE) logs -f
+	$(COMPOSE) $(ALL_PROFILES) logs -f
 
 doctor:
 	$(COMPOSE) up -d --wait kafka
@@ -46,4 +47,4 @@ proto:
 	  proto/auth.proto
 
 clean:
-	$(COMPOSE) down -v --remove-orphans
+	$(COMPOSE) $(ALL_PROFILES) down -v --remove-orphans
