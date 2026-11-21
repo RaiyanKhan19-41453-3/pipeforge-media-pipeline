@@ -1,10 +1,32 @@
 # Pipeforge
 
+![Go 1.23+](https://img.shields.io/badge/Go-1.23%2B-00ADD8?logo=go)
+![Apache Kafka](https://img.shields.io/badge/Kafka-KRaft-231F20?logo=apachekafka)
+![Postgres 16](https://img.shields.io/badge/Postgres-16-4169E1?logo=postgresql)
+![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
 A self-hostable, event-driven media processing pipeline (mini self-hosted Cloudinary).
 Clients upload files via API; Pipeforge runs them through processing stages and sends
 signed webhooks when work finishes. One Go module, Kafka in KRaft mode, Postgres
 (database-per-service), MinIO, Redis. Everything runs in Docker — nothing is installed
 on the host.
+
+## Features
+
+- **Upload once, fan out** — streamed multipart uploads (up to `MAX_UPLOAD_BYTES`) become
+  a job with one stage per file type: 256/512/1024px thumbnails, OCR text (tesseract),
+  first-page PDF OCR, and 720p-capable video transcode (ffmpeg).
+- **Event-driven and durable** — transactional outbox in the producing services,
+  at-least-once Kafka delivery, Redis `SETNX` idempotency, bounded retries with
+  exponential backoff, and a dead-letter topic for poison stages.
+- **Tenant-safe API** — per-tenant API keys (hashed at rest), gateway-enforced rate
+  limits, and tenant scoping injected at the edge so callers cannot read each other's
+  jobs or files.
+- **Observable** — JSON `slog` logs, `/healthz`, `/readyz` and Prometheus `/metrics` on
+  every service.
+- **Composable** — Docker Compose profiles: `core` (image/PDF), `full` (+ video), and
+  `billing` (+ per-tenant metering).
 
 ## Quickstart
 
