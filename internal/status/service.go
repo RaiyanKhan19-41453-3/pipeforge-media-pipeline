@@ -16,28 +16,41 @@ func New(pool *pgxpool.Pool) *Service { return &Service{pool: pool} }
 func (s *Service) Healthy(ctx context.Context) error { return s.pool.Ping(ctx) }
 
 func (s *Service) HandleFileUpload(ctx context.Context, ev events.Event) error {
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO files (id, tenant_id, filename, mime, size, object_key, status)
-		 VALUES ($1,$2,$3,$4,$5,$6,'uploaded')
-		 ON CONFLICT (id) DO NOTHING`,
-		ev.FileID, ev.TenantID, ev.Filename, ev.MIME, ev.Size, ev.ObjectKey)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	tag, err := s.pool.Exec(ctx,
-		`INSERT INTO jobs (id, tenant_id, file_id, status) VALUES ($1,$2,$3,'uploaded')
-		 ON CONFLICT (id) DO NOTHING`, ev.JobID, ev.TenantID, ev.FileID)
-	if err != nil || tag.RowsAffected() == 0 {
+	defer tx.Rollback(ctx)
+	// Advisory lock works even before the job row exists, serializing this
+	// handler with the requested/completed handlers for the same job.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, ev.JobID); err != nil {
 		return err
 	}
-	// Stage events may have been processed before file.uploaded (different
-	// topics); reconcile counters from whatever stage rows already exist.
-	_, err = s.pool.Exec(ctx,
-		`UPDATE jobs SET
-		   stages_total = (SELECT count(*) FROM stages WHERE job_id=$1),
-		   stages_done = (SELECT count(*) FROM stages WHERE job_id=$1 AND status='completed')
-		 WHERE id=$1`, ev.JobID)
-	return err
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO files (id, tenant_id, filename, mime, size, object_key, status)
+		 VALUES ($1,$2,$3,$4,$5,$6,'uploaded')
+		 ON CONFLICT (id) DO NOTHING`,
+		ev.FileID, ev.TenantID, ev.Filename, ev.MIME, ev.Size, ev.ObjectKey); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx,
+		`INSERT INTO jobs (id, tenant_id, file_id, status) VALUES ($1,$2,$3,'uploaded')
+		 ON CONFLICT (id) DO NOTHING`, ev.JobID, ev.TenantID, ev.FileID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() > 0 {
+		// Stage events may have been processed before file.uploaded; reconcile
+		// counters from whatever stage rows already exist.
+		if _, err := tx.Exec(ctx,
+			`UPDATE jobs SET
+			   stages_total = (SELECT count(*) FROM stages WHERE job_id=$1),
+			   stages_done = (SELECT count(*) FROM stages WHERE job_id=$1 AND status='completed')
+			 WHERE id=$1`, ev.JobID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Service) HandleRequested(ctx context.Context, ev events.Event) error {
@@ -46,6 +59,9 @@ func (s *Service) HandleRequested(ctx context.Context, ev events.Event) error {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, ev.JobID); err != nil {
+		return err
+	}
 	// Lock order must match HandleStageCompleted (job row first, then stage
 	// row) or concurrent requested/completed events can deadlock.
 	var dummy string
@@ -74,7 +90,11 @@ func (s *Service) HandleStageCompleted(ctx context.Context, ev events.Event) err
 	defer tx.Rollback(ctx)
 
 	// stage.completed can arrive before <stage>.requested (different topics).
-	// Lock the job row and upsert the stage so counters stay correct either way.
+	// Serialize with the other handlers via an advisory lock, then lock the
+	// job row and upsert the stage so counters stay correct either way.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, ev.JobID); err != nil {
+		return err
+	}
 	var dummy string
 	_ = tx.QueryRow(ctx, `SELECT id FROM jobs WHERE id=$1 FOR UPDATE`, ev.JobID).Scan(&dummy)
 	var stageExists bool
