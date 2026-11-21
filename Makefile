@@ -8,13 +8,16 @@ dev: up-core
 	@$(COMPOSE) logs -f gateway router-svc worker-thumbnail worker-ocr
 
 up-core:
-	$(COMPOSE) --profile core up -d --build
+	$(COMPOSE) --profile core up -d
 
 up-full:
-	$(COMPOSE) --profile full up -d --build
+	$(COMPOSE) --profile full up -d
 
 up-billing:
-	$(COMPOSE) --profile billing up -d --build
+	$(COMPOSE) --profile billing up -d
+
+build:
+	bash scripts/build-images.sh
 
 down:
 	$(COMPOSE) --profile core --profile full --profile billing --profile test down
