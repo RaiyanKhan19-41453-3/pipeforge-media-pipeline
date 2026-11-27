@@ -107,16 +107,38 @@ inside the network, gRPC on 9090).
 Each box is a separate process with its own Postgres database. No service ever
 reads another service's tables.
 
-## Kafka topics
+## Kafka topics — how the services connect
 
-| topic | partition key | producer → consumers (consumer group) |
-|---|---|---|
-| `file.uploaded` | tenant_id | ingest → router (`router`) |
-| `thumbnail.requested` / `ocr.requested` / `transcode.requested` | file_id | router → matching worker (`worker-<stage>`) |
-| `stage.completed` / `stage.failed` | file_id | worker → router, status, webhook, billing (each its own group) |
-| `stage.retry` | file_id | worker → same worker (re-emitted when `not_before` is due) |
-| `stage.dlq` | file_id | worker → nobody (manual inspection) |
-| `job.completed` | job_id | router → status, webhook |
+A topic is like a bulletin board: a service posts a message, and **any number of other
+services can read that same message independently** (each has its own consumer group).
+That is why one event can drive several services without the publisher calling them.
+
+```
+ingest ──file.uploaded──▶ router ──<stage>.requested──▶ workers
+                           │                              │
+                           │        stage.* (fan-out)     │
+                           └──────────────┬───────────────┘
+                        ┌─────────────────┼──────────────────┐
+                        ▼                 ▼                  ▼
+                     router            status            webhook      billing
+                  (tick checklist)  (read API)        (HTTP POST)   (usage)
+                           │
+                           └──job.completed──▶ status, webhook
+```
+
+| topic | partition key | posted by | read by (consumer group) |
+|---|---|---|---|
+| `file.uploaded` | tenant_id | ingest | router (`router`), status (`status`) |
+| `thumbnail.requested` / `ocr.requested` / `transcode.requested` | file_id | router | matching worker (`worker-<stage>`), status (`status-requested`) |
+| `stage.completed` | file_id | workers | router (`router-aggregator`), status (`status-stages`), webhook (`webhook`), billing (`billing`) |
+| `stage.failed` / `stage.dlq` | file_id | workers | router (`router-failures`), status (`status-failures`), webhook (`webhook`) |
+| `stage.retry` | file_id | workers | same worker (`worker-<stage>-retry`) when `not_before` is due; webhook (`webhook`) |
+| `job.completed` | job_id | router | status (`status-jobs`), webhook (`webhook`) |
+
+**Fan-out example:** when the OCR worker posts `stage.completed`, four services read
+that same message — router ticks its checklist, status updates the query table, webhook
+queues a notification, and billing adds the usage. The worker doesn't know any of them
+exist.
 
 ## API reference
 
